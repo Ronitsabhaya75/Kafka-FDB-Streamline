@@ -124,44 +124,6 @@ class Record:
     source_id: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class KafkaSinkIdentity:
-    """Target Kafka cluster and topic for sink-mismatch protection."""
-
-    cluster_id: str
-    topic: str
-
-
-@dataclass(frozen=True, slots=True)
-class CDCCheckpoint:
-    """Durable CDC checkpoint state recorded in FoundationDB."""
-
-    format_version: int
-    source_id: str
-    stream_name: str
-    last_consumed_version: int
-    sink: KafkaSinkIdentity
-    updating_instance_id: str
-    update_timestamp_ns: int
-    lease_epoch: int
-    stream_id: int | None = None
-    range_config_fingerprint: bytes = b""
-
-
-@dataclass(frozen=True, slots=True)
-class LeaderLease:
-    """Leader lease state recorded in FoundationDB for active leader coordination."""
-
-    format_version: int
-    source_id: str
-    stream_name: str
-    owner_instance_id: str
-    lease_epoch: int
-    heartbeat_sequence: int
-    expiration_timestamp_ns: int
-    stream_id: int | None = None
-
-
 type DedupKey = tuple[str, int, int, int] | tuple[int, int]
 type LegacyDedupKey = tuple[int, int]
 

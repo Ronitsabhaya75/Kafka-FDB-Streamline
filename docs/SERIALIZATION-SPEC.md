@@ -117,31 +117,10 @@ Guarantees on every returned `Record`: `type` is a plain `int` in 0..255; versio
 Every returned `Mutation` / `MutationBatch` can be re-serialized (`Mutation` satisfies
 `NativeMutation`). A returned `VersionEnd` is not always a valid
 `serialize_version_end` input: its `bridge_timestamp_ns` may be `None` or outside the
-serializer range. A `VersionEnd` record on wire carrying a `directory` field is rejected as `MALFORMED_WIRE`.
+serializer range. A `VersionEnd` record on wire carrying a `directory` field is rejected as `DIRECTORY_MISMATCH`.
 Metadata carries no guarantee: `stream_name` may be `""`, and
 `Record.bridge_timestamp_ns` and `VersionEnd.bridge_timestamp_ns` may each be `None`
 (absent) or outside the serializer's range. They are read independently of each other.
-
-### 2.4 Control-plane state serialization
-
-Defined in `fdbkafka.bridge.state.v1` ([`state.proto`](../protobuf/proto/fdbkafka/bridge/state/v1/state.proto))
-and handled by `serialize_checkpoint`, `deserialize_checkpoint`, `serialize_leader_lease`, and
-`deserialize_leader_lease`:
-
-```python
-serialize_checkpoint(checkpoint: CDCCheckpoint) -> bytes
-deserialize_checkpoint(data: bytes) -> CDCCheckpoint
-serialize_leader_lease(lease: LeaderLease) -> bytes
-deserialize_leader_lease(data: bytes) -> LeaderLease
-```
-
-| State Type | Fields |
-|---|---|
-| `KafkaSinkIdentity` | `cluster_id: str`, `topic: str` |
-| `CDCCheckpoint` | `format_version: int`, `source_id: str`, `stream_name: str`, `last_consumed_version: int`, `sink: KafkaSinkIdentity`, `updating_instance_id: str`, `update_timestamp_ns: int`, `lease_epoch: int`, `stream_id: int \| None`, `range_config_fingerprint: bytes` |
-| `LeaderLease` | `format_version: int`, `source_id: str`, `stream_name: str`, `owner_instance_id: str`, `lease_epoch: int`, `heartbeat_sequence: int`, `expiration_timestamp_ns: int`, `stream_id: int \| None` |
-
-See [`BRIDGE-STATE-SPEC.md`](BRIDGE-STATE-SPEC.md) for full control-plane contract and recovery invariants.
 
 ## 3. Wire format
 
@@ -193,8 +172,7 @@ SerializationError(Exception)
 ├── InputTypeError(SerializationError, TypeError)        .field, .index
 ├── InputValueError(SerializationError, ValueError)      .field, .index
 │   └── RecordTooLargeError                              .record_bytes, .max_record_bytes
-├── RecordDecodeError(SerializationError, ValueError)    .reason: DecodeFailure, .index
-└── StateDecodeError(SerializationError, ValueError)     .reason: DecodeFailure
+└── RecordDecodeError(SerializationError, ValueError)    .reason: DecodeFailure, .index
 ```
 
 - `field` is the parameter or attribute name as spelled in the public API (`"data"` for
@@ -203,8 +181,7 @@ SerializationError(Exception)
   `index = None` when the version end is what does not fit.
 - Serialize functions raise only `InputTypeError` / `InputValueError` (and
   `RecordTooLargeError` from `serialize_version_group`). `deserialize_record` raises only
-  `InputTypeError` (non-`bytes` data) / `RecordDecodeError`. `deserialize_checkpoint` and
-  `deserialize_leader_lease` raise `InputTypeError` or `StateDecodeError`. No protobuf exception
+  `InputTypeError` (non-`bytes` data) / `RecordDecodeError`. No protobuf exception
   escapes.
 - Messages never contain key, value or stream-name content: `bytes` and `str` inputs are
   described by their Python type.
@@ -218,20 +195,17 @@ SerializationError(Exception)
 | `NO_RECORD_ARM` | no `record` arm set: `b""`, foreign bytes, or an arm from a newer schema |
 | `NO_MUTATION_ARM` | mutation with no `mutation` arm set |
 | `MISSING_VERSION_INDEX` | mutation without `version_index` |
-| `VERSION_OUT_OF_RANGE` | `fdb_version > 2**63-1` (the wire field is `uint64`, a native version `int64`) or state version outside `-1..2**63-1` |
+| `VERSION_OUT_OF_RANGE` | `fdb_version > 2**63-1` (the wire field is `uint64`, a native version `int64`) |
 | `TYPE_CODE_OUT_OF_RANGE` | `mutation_type` outside 0..255 |
 | `EMPTY_BATCH` | `batch` arm with no mutations |
 | `INCONSISTENT_BATCH` | mixed `fdb_version`, or `sequence_no[i] != sequence_no[0] + i`; `index` = first offender |
-| `UNSUPPORTED_FORMAT_VERSION` | state format version not in supported format versions (`2` for `CDCCheckpoint`, `1` for `LeaderLease`) |
 
 Arms that are present but all-default (e.g. empty `version_end` → `VersionEnd(0, 0, None)`) are
 accepted: presence is checked, not content.
 
 **Handling.** Input errors are programmer or configuration bugs: the bridge must fail, not skip
 (dropping one mutation breaks its version group), and must not acknowledge. `RecordDecodeError`
-is the only error a reader should route around (skip or dead-letter, and alarm). In contrast,
-control-plane state decode failures (`StateDecodeError`) must **fail closed**; checkpoints and
-leases cannot be skipped or dead-lettered.
+is the only error a reader should route around (skip or dead-letter, and alarm).
 
 ## 6. Reader contract for one version group
 
