@@ -96,6 +96,9 @@ class _Worker:
     bridge: WorkerBridge | None = None
     thread: threading.Thread | None = None
     stopping: bool = field(default=False)
+    # Teardown timed out, so the bridge may still hold resources; the entry must
+    # stay registered and must not be relabelled STOPPED by a run() that exited.
+    teardown_stuck: bool = field(default=False)
     cancelled: bool = field(default=False)
     stop_deadline: float | None = field(default=None)
     start_done: threading.Event = field(default_factory=threading.Event)
@@ -170,7 +173,7 @@ class StreamSupervisor:
         self._start_worker(spec)
 
     def remove_worker(self, key: StreamKey) -> None:
-        """Stop one worker within the default budget and drop it.
+        """Stop one worker within the default budget and drop it once it is down.
 
         A worker whose start is still in flight is cancelled: its start aborts
         and rolls back (the concurrent :meth:`add_worker` raises
@@ -179,9 +182,11 @@ class StreamSupervisor:
         Raises:
             KeyError: If no worker is registered under ``key``.
             TimeoutError: If the worker does not stop (or its start does not
-                finish rolling back) within the budget; a worker that has
-                already been published stays registered so removal can be
-                retried.
+                finish rolling back) within the budget, or ``bridge.stop``
+                itself reports a teardown timeout. A published worker then
+                stays registered as ``UNHEALTHY`` so removal can be retried and
+                the stream cannot be re-added while its bridge may still hold
+                resources.
         """
         deadline = self._default_deadline()
         with self._lock:
@@ -349,16 +354,25 @@ class StreamSupervisor:
             if not worker.stopping:
                 logger.exception("worker %s failed", worker.spec.stream_name)
             with self._lock:
-                worker.error = repr(exc)
-                worker.state = (
-                    WorkerState.STOPPED if worker.stopping else WorkerState.UNHEALTHY
-                )
+                if not worker.teardown_stuck:
+                    worker.error = repr(exc)
+                    worker.state = (
+                        WorkerState.STOPPED
+                        if worker.stopping
+                        else WorkerState.UNHEALTHY
+                    )
         else:
             with self._lock:
-                worker.state = WorkerState.STOPPED
+                if not worker.teardown_stuck:
+                    worker.state = WorkerState.STOPPED
 
     def _stop_workers(self, workers: list[_Worker], deadline: float) -> None:
         """Stop and join ``workers`` under ``deadline``; drop those that finish.
+
+        A worker whose ``bridge.stop`` raised ``TimeoutError``, or whose stopper
+        or run thread outlives the deadline, is kept registered as ``UNHEALTHY``:
+        its bridge may still hold a listener, producer or transactional id, so
+        the identity must not be re-registered until a retry tears it down.
 
         Each ``bridge.stop`` runs on its own daemon thread so a bridge that
         ignores its deadline cannot extend the caller's budget, and so stops
@@ -402,12 +416,18 @@ class StreamSupervisor:
                 worker.thread.join(max(0.0, deadline - time.monotonic()))
             stopper_alive = stopper.is_alive()
             worker_alive = worker.thread is not None and worker.thread.is_alive()
-            if stopper_alive or worker_alive:
+            timed_out = any(isinstance(f, TimeoutError) for f in failures)
+            if stopper_alive or worker_alive or timed_out:
                 stuck.append(worker.spec.stream_name)
+                with self._lock:
+                    worker.teardown_stuck = True
+                    worker.state = WorkerState.UNHEALTHY
+                    worker.error = "teardown did not complete before the deadline"
                 continue
             if failures:
                 errors.append(failures[0])
             with self._lock:
+                worker.teardown_stuck = False
                 worker.state = WorkerState.STOPPED
                 if self._workers.get(stream_key(worker.spec)) is worker:
                     del self._workers[stream_key(worker.spec)]
