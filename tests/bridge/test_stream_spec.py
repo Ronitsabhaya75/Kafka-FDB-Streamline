@@ -75,6 +75,60 @@ def test_validate_specs_rejects_overlapping_ranges() -> None:
         validate_stream_specs([a, b])
 
 
+def test_validate_specs_rejects_overlap_across_source_ids() -> None:
+    a = _spec(stream_name="a", begin_key=b"a", end_key=b"m", cursor_file="/tmp/a.json")
+    b = _spec(
+        source_id="other",
+        stream_name="b",
+        begin_key=b"k",
+        end_key=b"z",
+        topic="t2",
+        cursor_file="/tmp/b.json",
+    )
+    with pytest.raises(ValueError, match="overlapping"):
+        validate_stream_specs([a, b])
+
+
+def test_validate_specs_rejects_duplicate_cursor_file() -> None:
+    a = _spec(stream_name="a", cursor_file="/tmp/shared.json")
+    b = _spec(
+        source_id="other",
+        stream_name="b",
+        begin_key=b"m",
+        end_key=b"z",
+        topic="t2",
+        cursor_file="/tmp/shared.json",
+    )
+    with pytest.raises(ValueError, match="cursor_file"):
+        validate_stream_specs([a, b])
+
+
+def test_validate_specs_rejects_cursor_file_equal_after_normalization() -> None:
+    a = _spec(stream_name="a", cursor_file="/tmp/shared.json")
+    b = _spec(
+        stream_name="b",
+        begin_key=b"m",
+        end_key=b"z",
+        topic="t2",
+        cursor_file="/tmp/sub/../shared.json",
+    )
+    with pytest.raises(ValueError, match="cursor_file"):
+        validate_stream_specs([a, b])
+
+
+def test_validate_specs_allows_checkpoint_path_specs_without_cursor_file() -> None:
+    a = _spec(stream_name="a", cursor_file=None, checkpoint_path=("ckpt", "a"))
+    b = _spec(
+        stream_name="b",
+        begin_key=b"m",
+        end_key=b"z",
+        topic="t2",
+        cursor_file=None,
+        checkpoint_path=("ckpt", "b"),
+    )
+    validate_stream_specs([a, b])
+
+
 def test_validate_specs_rejects_duplicate_transactional_id() -> None:
     a = _spec(transactional_id="tx", cursor_file="/tmp/a.json")
     b = _spec(
