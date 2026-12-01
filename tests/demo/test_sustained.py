@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import importlib
+import math
 import sys
 from types import ModuleType
 
 import pytest
 
 from demo.sustained import (
+    CommitLatencyTracker,
     SustainedStats,
     caught_up,
+    cursor_version_lag,
     default_max_backlog,
     mutation_backlog,
+    nearest_rank_percentile,
+    seed_index_horizon,
 )
 
 
@@ -39,6 +44,66 @@ def test_caught_up_requires_progress() -> None:
     assert caught_up(written=5, published=4) is False
     assert caught_up(written=5, published=5) is True
     assert caught_up(written=5, published=6) is True
+
+
+def test_seed_sets_do_not_count_as_workload_catchup() -> None:
+    """Published seed sets must not satisfy catch-up ahead of the workload.
+
+    Eight workload mutations plus two seed sets is ten publishes. Comparing
+    that total with ten workload writes reports catch-up while two workload
+    mutations are still missing. Catch-up uses the workload publish count.
+    """
+    workload_written = 10
+    seed_sets = 2
+    workload_published = 8
+    assert workload_published + seed_sets >= workload_written
+    assert caught_up(written=workload_written, published=workload_published) is False
+
+
+def test_seed_horizon_is_fixed_before_registration() -> None:
+    assert (
+        seed_index_horizon(count_cap=140, target_rate=500, duration=30, chunk_size=50)
+        == 140
+    )
+    assert (
+        seed_index_horizon(count_cap=None, target_rate=500, duration=30, chunk_size=50)
+        == 15_050
+    )
+    assert (
+        seed_index_horizon(count_cap=None, target_rate=0, duration=30, chunk_size=500)
+        == 0
+    )
+
+
+def test_cursor_version_lag_is_writer_minus_consumed() -> None:
+    assert cursor_version_lag(writer_version=0, consumed_version=10) == 0
+    assert cursor_version_lag(writer_version=50, consumed_version=20) == 30
+    assert cursor_version_lag(writer_version=20, consumed_version=50) == 0
+
+
+def test_cursor_lag_tracks_current_and_max() -> None:
+    stats = SustainedStats()
+    assert stats.sample_cursor_lag(12) == 12
+    assert stats.sample_cursor_lag(4) == 4
+    assert stats.current_cursor_lag == 4
+    assert stats.max_cursor_lag == 12
+
+
+def test_ack_latency_percentile_matches_nearest_rank() -> None:
+    assert math.isnan(nearest_rank_percentile([], 50))
+    assert nearest_rank_percentile([10.0, 30.0, 20.0], 50) == 20.0
+    assert nearest_rank_percentile([10.0, 30.0, 20.0], 100) == 30.0
+
+
+def test_checkpoint_covers_commit_latency_once() -> None:
+    tracker = CommitLatencyTracker()
+    tracker.note_commit(100, 1_000_000_000)
+    tracker.observe_checkpoint(99, 1_005_000_000)
+    assert tracker.snapshot_ms() == []
+    tracker.observe_checkpoint(100, 1_020_000_000)
+    assert tracker.snapshot_ms() == [20.0]
+    tracker.observe_checkpoint(150, 1_030_000_000)
+    assert tracker.snapshot_ms() == [20.0]
 
 
 def test_sustained_stats_tracks_peak_backlog() -> None:

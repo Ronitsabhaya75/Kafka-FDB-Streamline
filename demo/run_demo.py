@@ -12,12 +12,15 @@ Demonstrates the Kafka Bridge running as an autonomous streaming daemon:
 Modes:
   * ``batch`` (default): write a fixed mutation count, then wait for the bridge.
   * ``sustained``: write concurrently with the bridge for a duration at a target
-    rate, measure backlog / catch-up, and verify at-least-once delivery.
+    rate, measure mutation backlog, cursor-version lag, and commit-to-ack
+    latency, then verify at-least-once delivery.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 import random
 import struct
@@ -29,13 +32,27 @@ from collections.abc import Sequence
 from typing import Any
 
 import fdb
-from confluent_kafka import Consumer, KafkaException
+from confluent_kafka import Consumer, KafkaError, KafkaException
+from confluent_kafka.admin import AdminClient, NewTopic
 
-from demo.sustained import SustainedStats, caught_up, default_max_backlog
-from demo.workload import verify_workload, verify_workload_at_least_once
+from demo.sustained import (
+    CommitLatencyTracker,
+    SustainedStats,
+    caught_up,
+    cursor_version_lag,
+    default_max_backlog,
+    nearest_rank_percentile,
+    seed_index_horizon,
+)
+from demo.workload import (
+    verify_workload,
+    verify_workload_at_least_once,
+    workload_consumption_complete,
+)
 from fdb_kafka_bridge.bridge.config import from_dict
 from fdb_kafka_bridge.bridge.pipeline import Bridge
 from fdb_kafka_bridge.cdc.client import FDBClient
+from fdb_kafka_bridge.cdc.errors import CDCError
 from fdb_kafka_bridge.cdc.listener import strinc
 from fdbkafka.cdc.v1 import mutations_pb2
 
@@ -45,6 +62,8 @@ DEFAULT_SUSTAINED_DURATION_SECONDS = 30.0
 DEFAULT_SUSTAINED_TARGET_RATE = 500.0
 DEFAULT_CATCHUP_TIMEOUT_SECONDS = 60.0
 DEFAULT_SEED = 1
+# FDB's default version clock. Used only to print cursor lag in seconds.
+_VERSIONS_PER_SECOND = 1_000_000
 
 # Names for every mutation type that the native CDC API may emit.
 MUTATION_TYPE_NAMES: dict[int, str] = {
@@ -252,26 +271,35 @@ def _seed_clear_targets(database: Any, prefix: bytes, indexes: Sequence[int]) ->
         _seed_chunk(database, clear_indexes[offset : offset + 500])
 
 
-def _commit_chunk_with_seed(
+def _commit_workload_chunk(
     database: Any, prefix: bytes, start_idx: int, chunk_size: int
-) -> None:
-    """Seed clear targets then commit ``chunk_size`` mutations from ``start_idx``.
+) -> tuple[int, int]:
+    """Commit workload mutations and return the commit version.
+
+    Does not write clear-range seed keys. Those are committed before CDC
+    registration so they never become stream mutations.
 
     Args:
         database: FoundationDB database connection.
         prefix: Workload key prefix.
         start_idx: First workload index.
         chunk_size: Number of mutations to commit.
+
+    Returns:
+        ``(committed_version, started_ns)``. ``started_ns`` is taken before
+        the commit so ack latency includes FoundationDB commit time.
     """
-    indexes = list(range(start_idx, start_idx + chunk_size))
-    _seed_clear_targets(database, prefix, indexes)
-
-    @fdb.transactional
-    def _commit(tr: Any) -> None:
-        for index in indexes:
-            _apply_one_mutation(tr, prefix, index)
-
-    _commit(database)
+    indexes = range(start_idx, start_idx + chunk_size)
+    started_ns = time.time_ns()
+    tr = database.create_transaction()
+    while True:
+        try:
+            for index in indexes:
+                _apply_one_mutation(tr, prefix, index)
+            tr.commit().wait()
+            return int(tr.get_committed_version()), started_ns
+        except fdb.FDBError as exc:
+            tr.on_error(exc).wait()
 
 
 def _consume_records(
@@ -420,6 +448,14 @@ class _ConcurrentKafkaCollector:
                 if message is None:
                     continue
                 if message.error() is not None:
+                    # Topic creation and subscribe still race, and EOF is not
+                    # a delivery failure. Both are retried on the next poll.
+                    code = message.error().code()
+                    if code in (
+                        KafkaError._PARTITION_EOF,
+                        KafkaError.UNKNOWN_TOPIC_OR_PART,
+                    ):
+                        continue
                     raise KafkaException(message.error())
                 value = message.value()
                 if value is None:
@@ -454,34 +490,101 @@ def _record_mutation_count(records: Sequence[mutations_pb2.FDBMutationRecord]) -
 def _drain_collector(
     collector: _ConcurrentKafkaCollector,
     *,
-    min_mutations: int,
+    prefix: bytes,
+    count: int,
     timeout: float,
 ) -> list[mutations_pb2.FDBMutationRecord]:
-    """Wait until the collector has at least ``min_mutations``, then stop it.
+    """Wait until unique coverage and VersionEnds are complete, then stop.
+
+    A raw mutation count is not the stop condition. Duplicates can reach
+    ``count`` while an index is still missing, and the last mutation can
+    arrive before its VersionEnd.
 
     Args:
         collector: Running concurrent Kafka collector.
-        min_mutations: Minimum decoded mutations required before stop.
-        timeout: Maximum seconds to wait for the collector to catch up.
+        prefix: Workload key prefix.
+        count: Workload mutations that must all appear at least once.
+        timeout: Maximum seconds to wait.
 
     Returns:
         All records accumulated by the collector.
 
     Raises:
-        TimeoutError: If the collector does not reach ``min_mutations`` in time.
+        TimeoutError: If coverage and version boundaries are still incomplete.
+        AssertionError: If a coordinate is replayed with different contents.
         RuntimeError: If the collector thread failed.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if collector.mutation_count() >= min_mutations:
+        if workload_consumption_complete(collector.snapshot(), prefix, count):
             return collector.stop(timeout=15.0)
         time.sleep(0.2)
     got = collector.mutation_count()
     collector.request_stop()
     raise TimeoutError(
-        f"Kafka collector decoded {got} of {min_mutations} mutations "
-        f"within {timeout}s drain window"
+        f"Kafka collector decoded {got} mutations but unique workload coverage "
+        f"and VersionEnd boundaries were incomplete within {timeout}s"
     )
+
+
+def _listener_consumed_version(bridge: Bridge) -> int | None:
+    """Return the bridge listener's ``last_consumed_version``, if readable.
+
+    Args:
+        bridge: Started bridge. The listener is the same cursor the benchmark
+            samples for version lag.
+
+    Returns:
+        The consumed version, or None when the listener has no position yet.
+    """
+    listener = bridge._listener
+    if listener is None:
+        return None
+    try:
+        version = listener.get_position().last_consumed_version
+    except (AttributeError, TypeError, ValueError, CDCError):
+        return None
+    # -1 means the listener has not consumed a commit yet. Treating it as a
+    # real cursor reports the cluster read version as lag.
+    if type(version) is not int or version < 0:
+        return None
+    return version
+
+
+def _checkpoint_version(path: str) -> int | None:
+    """Return ``last_consumed_version`` from a cursor file written after ack.
+
+    Args:
+        path: Durable cursor JSON path.
+
+    Returns:
+        The checkpointed version, or None when the file is missing or unreadable.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    version = data.get("last_consumed_version")
+    if type(version) is not int:
+        return None
+    return version
+
+
+def _format_ms(value: float) -> str:
+    """Format a latency sample, or ``n/a`` when no samples exist.
+
+    Args:
+        value: Milliseconds, or NaN.
+
+    Returns:
+        A short display string.
+    """
+    if math.isnan(value):
+        return "n/a"
+    return f"{value:.3f}ms"
 
 
 def _stop_bridge(bridge: Bridge | None, thread: threading.Thread | None) -> None:
@@ -505,6 +608,41 @@ def _stop_bridge(bridge: Bridge | None, thread: threading.Thread | None) -> None
         bridge.stop()
     except Exception as exc:
         print(f"      WARNING: bridge.stop() failed: {exc!r}", file=sys.stderr)
+
+
+def _ensure_topic(bootstrap_servers: str, topic: str) -> None:
+    """Create ``topic`` before the sustained collector subscribes.
+
+    The collector starts before the first produce. Subscribing to a topic the
+    broker has never seen aborts the poll loop with ``UNKNOWN_TOPIC_OR_PART``.
+
+    Args:
+        bootstrap_servers: Kafka broker addresses.
+        topic: Topic name.
+
+    Raises:
+        KafkaException: If creation fails for a reason other than the topic
+            already existing.
+        TimeoutError: If the topic is not visible within 30 seconds.
+    """
+    admin = AdminClient({"bootstrap.servers": bootstrap_servers})
+    future = admin.create_topics(
+        [NewTopic(topic, num_partitions=1, replication_factor=1)]
+    )[topic]
+    try:
+        future.result(timeout=30)
+    except KafkaException as exc:
+        error = exc.args[0]
+        if getattr(error, "code", lambda: None)() != KafkaError.TOPIC_ALREADY_EXISTS:
+            raise
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        metadata = admin.list_topics(topic, timeout=5)
+        found = metadata.topics.get(topic)
+        if found is not None and found.error is None and len(found.partitions) >= 1:
+            return
+        time.sleep(0.2)
+    raise TimeoutError(f"Kafka topic {topic} was not visible within 30s")
 
 
 def _start_bridge(
@@ -835,9 +973,30 @@ def run_sustained_demo(
     collector: _ConcurrentKafkaCollector | None = None
     writer_errors: list[BaseException] = []
     written = 0
+    last_writer_version = 0
     written_lock = threading.Lock()
+    latency = CommitLatencyTracker()
+    chunk_size = 50 if target_rate > 0 else 500
 
     try:
+        horizon = seed_index_horizon(
+            count_cap=count_cap,
+            target_rate=target_rate,
+            duration=duration,
+            chunk_size=chunk_size,
+        )
+        if horizon > 0:
+            _seed_clear_targets(database, prefix, range(horizon))
+            print(
+                f"      Seeded clear-range targets for indexes [0, {horizon}) "
+                "before CDC registration."
+            )
+        else:
+            print(
+                "      Unbounded unthrottled run: not seeding clear targets "
+                "after CDC would publish those sets."
+            )
+
         print("\n[2/6] Kafka Bridge + Concurrent Consumer: Startup")
         bridge, bridge_thread, bridge_errors = _start_bridge(
             stream_name=stream_name,
@@ -846,6 +1005,7 @@ def run_sustained_demo(
             bootstrap_servers=bootstrap_servers,
             cursor_file=cursor_file,
         )
+        _ensure_topic(bootstrap_servers, topic)
         collector = _ConcurrentKafkaCollector(bootstrap_servers, topic)
         collector.start()
         time.sleep(1.0)
@@ -854,15 +1014,32 @@ def run_sustained_demo(
         print("\n[3/6] Concurrent Writer: Sustained Mixed Mutations")
         e2e_start = time.monotonic()
         write_deadline = e2e_start + duration
-        chunk_size = 50 if target_rate > 0 else 500
         next_index = 0
         last_published_for_sample = 0
         last_written_for_sample = 0
         sample_mark = e2e_start
+        last_progress_print = e2e_start
         backlog_warned = False
 
+        def _observe_cursors() -> None:
+            assert bridge is not None
+            with written_lock:
+                writer_version = last_writer_version
+            consumed = _listener_consumed_version(bridge)
+            # A non-positive position is "no cursor yet", not version 0. Sampling
+            # it would record the writer's absolute commit version as lag.
+            if consumed is not None and consumed > 0:
+                stats.sample_cursor_lag(
+                    cursor_version_lag(
+                        writer_version=writer_version, consumed_version=consumed
+                    )
+                )
+            checkpoint = _checkpoint_version(cursor_file)
+            if checkpoint is not None:
+                latency.observe_checkpoint(checkpoint, time.time_ns())
+
         def _writer() -> None:
-            nonlocal next_index, written
+            nonlocal next_index, written, last_writer_version
             try:
                 while time.monotonic() < write_deadline:
                     if count_cap is not None and next_index >= count_cap:
@@ -872,10 +1049,14 @@ def run_sustained_demo(
                         size = min(size, count_cap - next_index)
                     if size <= 0:
                         break
-                    _commit_chunk_with_seed(database, prefix, next_index, size)
+                    version, started_ns = _commit_workload_chunk(
+                        database, prefix, next_index, size
+                    )
+                    latency.note_commit(version, started_ns)
                     next_index += size
                     with written_lock:
                         written = next_index
+                        last_writer_version = version
                     if target_rate > 0:
                         expected = next_index / target_rate
                         elapsed = time.monotonic() - e2e_start
@@ -906,6 +1087,7 @@ def run_sustained_demo(
                 last_published_for_sample = pub
                 last_written_for_sample = w
                 sample_mark = time.monotonic()
+            _observe_cursors()
             if backlog > threshold and not backlog_warned:
                 backlog_warned = True
                 print(
@@ -913,7 +1095,11 @@ def run_sustained_demo(
                     f"{threshold:,} (continuing; catch-up is the hard gate)",
                     file=sys.stderr,
                 )
-            time.sleep(0.2)
+            now = time.monotonic()
+            if now - last_progress_print >= 2.0:
+                print(f"      ... written={w:,} published={pub:,} backlog={backlog:,}")
+                last_progress_print = now
+            time.sleep(0.05)
 
         writer_thread.join(timeout=30.0)
         if writer_errors:
@@ -944,7 +1130,9 @@ def run_sustained_demo(
                 written=stats.written, published=bridge.mutations_published
             )
             stats.batches_acked = bridge.batches_acked
-            time.sleep(0.2)
+            _observe_cursors()
+            time.sleep(0.05)
+        _observe_cursors()
         stats.catchup_seconds = time.monotonic() - catchup_start
         stats.published = bridge.mutations_published
         stats.batches_acked = bridge.batches_acked
@@ -963,7 +1151,10 @@ def run_sustained_demo(
         print("\n[5/6] Verification: At-Least-Once + VersionEnd Integrity")
         assert collector is not None
         consumed = _drain_collector(
-            collector, min_mutations=stats.written, timeout=max(catchup_timeout, 15.0)
+            collector,
+            prefix=prefix,
+            count=stats.written,
+            timeout=max(catchup_timeout, 15.0),
         )
         result = verify_workload_at_least_once(consumed, prefix, stats.written)
         versions = sum(1 for rec in consumed if rec.HasField("version_end"))
@@ -979,6 +1170,7 @@ def run_sustained_demo(
         metrics = bridge.metrics
         bridge.stop()
         stats.e2e_seconds = time.monotonic() - e2e_start
+        stats.delivery_latency_ms = latency.snapshot_ms()
         avg_sample_interval = (
             sum(stats.monitor_sample_intervals) / len(stats.monitor_sample_intervals)
             if stats.monitor_sample_intervals
@@ -989,10 +1181,20 @@ def run_sustained_demo(
             f"records={metrics.records_published:,} "
             f"acks={metrics.batches_acked:,} retries={metrics.errors_retried:,}"
         )
+        latency_ms = stats.delivery_latency_ms
         print(
             f"      max_backlog={stats.max_backlog:,} "
+            f"cursor_lag_versions current={stats.current_cursor_lag:,} "
+            f"max={stats.max_cursor_lag:,} "
+            f"(~{stats.max_cursor_lag / _VERSIONS_PER_SECOND:.3f}s) "
             f"catchup={stats.catchup_seconds:.3f}s "
-            f"e2e={stats.e2e_seconds:.3f}s "
+            f"e2e={stats.e2e_seconds:.3f}s"
+        )
+        print(
+            f"      kafka_ack_latency_ms n={len(latency_ms)} "
+            f"p50={_format_ms(nearest_rank_percentile(latency_ms, 50))} "
+            f"p99={_format_ms(nearest_rank_percentile(latency_ms, 99))} "
+            f"max={_format_ms(max(latency_ms) if latency_ms else float('nan'))} "
             f"monitor_sample_interval={avg_sample_interval:.3f}s"
         )
         print(

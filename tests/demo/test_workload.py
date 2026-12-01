@@ -8,6 +8,7 @@ from demo.workload import (
     expected_mutation,
     verify_workload,
     verify_workload_at_least_once,
+    workload_consumption_complete,
 )
 from fdbkafka.cdc.v1 import mutations_pb2
 
@@ -259,4 +260,76 @@ class TestVerifyWorkloadAtLeastOnce:
         records = _stream(20)
         records[0].batch.mutations[2].version_index.sequence_no = 7
         with pytest.raises(AssertionError, match="sequence"):
+            verify_workload_at_least_once(records, PREFIX, 20)
+
+    def test_identical_coordinate_replay_is_accepted(self) -> None:
+        records = _stream(20)
+        replay = mutations_pb2.FDBMutation()
+        replay.CopyFrom(records[0].batch.mutations[0])
+        records[0].batch.mutations.append(replay)
+        result = verify_workload_at_least_once(records, PREFIX, 20)
+        assert result.duplicates == 1
+        assert result.missing == ()
+
+    def test_conflicting_contents_at_same_coordinate_fail(self) -> None:
+        records = [
+            mutations_pb2.FDBMutationRecord(
+                batch=mutations_pb2.FDBMutationBatch(
+                    mutations=[
+                        _mutation(_wire(0), 5, 0),
+                        _mutation(_wire(1), 5, 0),
+                    ]
+                )
+            ),
+            mutations_pb2.FDBMutationRecord(
+                version_end=mutations_pb2.VersionEnd(fdb_version=5, total_mutations=1)
+            ),
+        ]
+        with pytest.raises(AssertionError, match="conflicting contents"):
+            verify_workload_at_least_once(records, PREFIX, 2)
+
+    def test_duplicate_records_do_not_complete_unique_coverage(self) -> None:
+        records = _stream(20)
+        batch = records[0].batch
+        removed = batch.mutations[4]
+        replay = mutations_pb2.FDBMutation()
+        replay.CopyFrom(batch.mutations[0])
+        replay.version_index.sequence_no = removed.version_index.sequence_no
+        kept = [batch.mutations[i] for i in range(5) if i != 4]
+        del batch.mutations[:]
+        batch.mutations.extend([*kept, replay])
+        assert not workload_consumption_complete(records, PREFIX, 20)
+
+    def test_collection_waits_for_the_final_version_end(self) -> None:
+        complete = _stream(20)
+        open_versions = [rec for rec in complete if not rec.HasField("version_end")]
+        assert workload_consumption_complete(open_versions, PREFIX, 20) is False
+        assert workload_consumption_complete(complete, PREFIX, 20) is True
+
+    def test_clear_range_seed_is_not_a_workload_index(self) -> None:
+        records = _stream(20)
+        seed = _mutation((0, PREFIX + b"clr_00000001/m", b"seed"), 50, 0)
+        records.append(
+            mutations_pb2.FDBMutationRecord(
+                batch=mutations_pb2.FDBMutationBatch(mutations=[seed])
+            )
+        )
+        records.append(
+            mutations_pb2.FDBMutationRecord(
+                version_end=mutations_pb2.VersionEnd(fdb_version=50, total_mutations=1)
+            )
+        )
+        result = verify_workload_at_least_once(records, PREFIX, 20)
+        assert sum(result.type_counts.values()) == 20
+        assert result.duplicates == 0
+
+    def test_non_seed_under_clear_key_fails(self) -> None:
+        records = _stream(20)
+        bad = _mutation((0, PREFIX + b"clr_00000001/m", b"nope"), 50, 0)
+        records.append(
+            mutations_pb2.FDBMutationRecord(
+                batch=mutations_pb2.FDBMutationBatch(mutations=[bad])
+            )
+        )
+        with pytest.raises(AssertionError, match="index 1"):
             verify_workload_at_least_once(records, PREFIX, 20)

@@ -35,6 +35,8 @@ VERSIONSTAMP_LEN = 10
 _SET_VALUE = 0
 _CLEAR_RANGE = 1
 _INDEX_IN_KEY = re.compile(rb"[a-z_]+?(\d{8})")
+# Setup row written so a clear-range has a key to delete. Not a workload op.
+_CLEAR_SEED_KEY = re.compile(rb"clr_\d{8}/m\Z")
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,27 @@ def _native(m: mutations_pb2.FDBMutation) -> tuple[int, bytes, bytes]:
     return int(skm.mutation_type), skm.key, skm.value
 
 
+def _is_clear_range_seed(prefix: bytes, param1: bytes, param2: bytes) -> bool:
+    """Return whether this mutation is a clear-range setup row.
+
+    Sustained mode commits ``clr_<index>/m = seed`` while the CDC stream is
+    already live, so those sets are delivered next to the workload. They exist
+    only so the following clear-range has a key to remove. Batch mode writes
+    them before the stream is registered, and they never appear there.
+
+    Args:
+        prefix: Workload key prefix.
+        param1: Emitted key.
+        param2: Emitted value.
+
+    Returns:
+        True when the key and value are exactly that setup row.
+    """
+    if param2 != b"seed" or not param1.startswith(prefix):
+        return False
+    return _CLEAR_SEED_KEY.fullmatch(param1[len(prefix) :]) is not None
+
+
 def verify_workload(
     records: Iterable[mutations_pb2.FDBMutationRecord], prefix: bytes, count: int
 ) -> dict[int, int]:
@@ -226,8 +249,10 @@ def verify_workload_at_least_once(
     Same shape checks as :func:`verify_workload` (VersionEnd presence, gap-free
     sequence numbers per version, byte-for-byte mutation content), but repeated
     deliveries of the same workload index are counted as duplicates instead of
-    failing. Duplicate ``(fdb_version, sequence_no)`` coordinates and repeated
-    VersionEnds with the same ``total_mutations`` are tolerated for replay.
+    failing. A repeated ``(fdb_version, sequence_no)`` is a replay only when
+    its ``(mutation_type, param1, param2)`` matches the first record at that
+    coordinate. Different contents at the same coordinate fail. Repeated
+    VersionEnds with the same ``total_mutations`` are tolerated.
 
     Args:
         records: Decoded Kafka records, in any order.
@@ -240,20 +265,34 @@ def verify_workload_at_least_once(
 
     Raises:
         AssertionError: On missing indices, content mismatches, VersionEnd gaps,
-            or conflicting VersionEnd totals for the same version.
+            conflicting VersionEnd totals, or conflicting contents at one
+            ``(fdb_version, sequence_no)`` coordinate.
     """
     seqs_by_version: dict[int, set[int]] = defaultdict(set)
     totals: dict[int, int] = {}
     seen_counts: dict[int, int] = defaultdict(int)
     type_counts: dict[int, int] = defaultdict(int)
+    contents: dict[tuple[int, int], tuple[int, bytes, bytes]] = {}
     duplicates = 0
 
     def check(m: mutations_pb2.FDBMutation) -> None:
         nonlocal duplicates
         vi = m.version_index
-        seqs_by_version[vi.fdb_version].add(vi.sequence_no)
-
         type_code, p1, p2 = _native(m)
+        coord = (vi.fdb_version, vi.sequence_no)
+        native = (type_code, p1, p2)
+        prior = contents.get(coord)
+        if prior is None:
+            contents[coord] = native
+            seqs_by_version[vi.fdb_version].add(vi.sequence_no)
+        elif prior != native:
+            raise AssertionError(
+                f"conflicting contents at coordinate {coord}: {prior!r} vs {native!r}"
+            )
+        # Sequence is already recorded. The seed is inside this version's
+        # VersionEnd total, and it is not one of the workload indices.
+        if _is_clear_range_seed(prefix, p1, p2):
+            return
         match = _INDEX_IN_KEY.match(p1, len(prefix)) if p1.startswith(prefix) else None
         if match is None:
             raise AssertionError(f"key {p1!r} is not a workload key under prefix")
@@ -305,3 +344,34 @@ def verify_workload_at_least_once(
         duplicates=duplicates,
         missing=(),
     )
+
+
+def workload_consumption_complete(
+    records: Iterable[mutations_pb2.FDBMutationRecord], prefix: bytes, count: int
+) -> bool:
+    """Return whether Kafka has the full workload and closed version boundaries.
+
+    Ready only when every workload index is present, every observed version has
+    a VersionEnd, and each VersionEnd total matches its gap-free sequence
+    numbers. A raw mutation count at or above ``count`` is not enough:
+    duplicates can fill that count while an index or a VersionEnd is missing.
+
+    Args:
+        records: Decoded Kafka records, in any order.
+        prefix: Workload key prefix.
+        count: Number of workload operations written.
+
+    Returns:
+        True when :func:`verify_workload_at_least_once` accepts the records.
+
+    Raises:
+        AssertionError: If a coordinate or VersionEnd total conflicts. The
+            caller should fail instead of waiting.
+    """
+    try:
+        verify_workload_at_least_once(records, prefix, count)
+    except AssertionError as exc:
+        if str(exc).startswith("conflicting"):
+            raise
+        return False
+    return True

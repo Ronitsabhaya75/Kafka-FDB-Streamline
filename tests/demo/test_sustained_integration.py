@@ -41,3 +41,5 @@ def test_sustained_demo_catches_up_and_verifies() -> None:
     assert stats.published >= stats.written
     assert stats.catchup_seconds >= 0.0
     assert stats.catchup_seconds < 30.0
+    assert stats.max_cursor_lag >= stats.current_cursor_lag >= 0
+    assert stats.delivery_latency_ms

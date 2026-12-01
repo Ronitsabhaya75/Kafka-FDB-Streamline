@@ -24,21 +24,39 @@ exact-once content against the committed workload:
 Keep writing while the bridge and a Kafka consumer run concurrently, then assert
 catch-up and at-least-once delivery (duplicates reported, not treated as loss):
 
-1. Start the bridge daemon and a background Kafka collector.
+1. Seed clear-range targets, then start the bridge daemon and a background
+   Kafka collector. Seeds are committed before CDC registration so those
+   `SET_VALUE`s never enter Kafka.
 2. Run a background writer thread for `--duration` at `--target-rate`
-   (optional `--count` cap). The main thread monitors backlog and catch-up.
-3. Sample **mutation backlog** (`written - published`). This demo’s lag metric is
-   that backlog (not FDB version-cursor distance). Soft-warn once above
-   `--max-backlog`.
-4. After writers stop, wait until backlog is zero within `--catchup-timeout`.
-5. Drain the Kafka collector until decoded mutations cover the write set, then
-   verify every written index appears ≥1 time; count duplicates; check VersionEnds.
-6. Print written / published / acks / max backlog / catch-up / e2e timings.
+   (optional `--count` cap). The main thread monitors backlog, cursor lag,
+   and catch-up.
+3. Sample two different lags:
+   - **mutation backlog** (`written - published`), soft-warned once above
+     `--max-backlog`;
+   - **cursor-version lag** (`writer last committed version - bridge
+     last_consumed_version`), reported as current and maximum.
+4. After writers stop, wait until mutation backlog is zero within
+   `--catchup-timeout`.
+5. Keep consuming until every written index is present and every version has
+   a VersionEnd whose total matches its sequence numbers. A raw mutation count
+   is not enough: duplicates can reach that count early, and the last mutation
+   can arrive before its VersionEnd. Identical `(fdb_version, sequence_no)`
+   replays pass; conflicting contents at that coordinate fail.
+6. Print written / published / acks / backlog / cursor lag / commit-to-ack
+   latency / catch-up / e2e timings.
 
 **Lag threshold:** default `--max-backlog` is `max(target_rate * 5, 1000)` mutations
 (about five seconds of target throughput). Exceeding it prints a one-time warning;
-the hard gate is catch-up after writers stop. Monitor sample intervals in the
-summary are progress-tick gaps, not Kafka produce RTT.
+the hard gate is catch-up after writers stop.
+
+**Cursor lag** is FoundationDB versions, the same difference the v0.1.0 benchmark
+samples. The summary also prints that maximum divided by 1,000,000 as an
+approximate duration.
+
+**Kafka ack latency** is commit-start to the cursor checkpoint. The bridge writes
+that checkpoint only after the Kafka flush or transactional commit succeeds.
+Samples are polled, so each one can be late by up to one poll interval.
+Monitor sample intervals in the summary are progress-tick gaps, not this latency.
 
 ## Prerequisites
 
