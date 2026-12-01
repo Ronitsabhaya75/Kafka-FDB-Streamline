@@ -7,12 +7,14 @@ import os
 import signal
 import threading
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from fdb_kafka_bridge.bridge.supervisor import StreamSupervisor
+from fdb_kafka_bridge.bridge.stream_spec import StreamSpec
+from fdb_kafka_bridge.bridge.supervisor import StreamSupervisor, WorkerBridge
 from fdb_kafka_bridge.bridge.supervisor_cli import load_config, main, run_supervisor
 
 
@@ -43,12 +45,14 @@ def _two_stream_config() -> dict[str, object]:
     }
 
 
-def _fake_factory():
+def _fake_factory() -> (
+    tuple[Callable[[StreamSpec], WorkerBridge], dict[str, MagicMock]]
+):
     """Build a factory that returns MagicMock bridges keyed by stream name."""
 
     bridges: dict[str, MagicMock] = {}
 
-    def factory(spec):
+    def factory(spec: StreamSpec) -> WorkerBridge:
         bridge = MagicMock(name=f"bridge-{spec.stream_name}")
         shutdown = threading.Event()
 
@@ -86,9 +90,7 @@ def test_run_supervisor_starts_and_stops_two_streams() -> None:
         shutdown_timeout_seconds=5.0,
     )
 
-    def resolve():
-        from fdb_kafka_bridge.bridge.stream_spec import StreamSpec
-
+    def resolve() -> Sequence[StreamSpec]:
         return (
             StreamSpec(
                 source_id="a",
@@ -165,7 +167,10 @@ def test_sigterm_requests_supervisor_shutdown() -> None:
     request_shutdown.assert_called()
 
 
-@pytest.mark.parametrize("error", [RuntimeError("start failed"), TimeoutError("stop slow")])
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("start failed"), TimeoutError("stop slow")],
+)
 def test_main_runtime_failure_returns_one(tmp_path: Path, error: BaseException) -> None:
     path = tmp_path / "cfg.json"
     path.write_text(json.dumps(_two_stream_config()), encoding="utf-8")
