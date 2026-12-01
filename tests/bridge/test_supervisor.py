@@ -16,6 +16,18 @@ from fdb_kafka_bridge.bridge.supervisor import (
 )
 
 
+class _Gate:
+    """Lets a test hold a call in flight and observe that it has arrived."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def pass_through(self) -> None:
+        self.entered.set()
+        self.release.wait(10)
+
+
 class _FakeBridge:
     """Event-driven stand-in for ``Bridge`` with controllable failure modes."""
 
@@ -25,18 +37,27 @@ class _FakeBridge:
         *,
         fail_start: bool = False,
         hang_stop: threading.Event | None = None,
+        start_gate: _Gate | None = None,
+        fail_request_shutdown: bool = False,
     ) -> None:
         self.spec = spec
         self.fail_start = fail_start
         self.hang_stop = hang_stop
+        self.start_gate = start_gate
+        self.fail_request_shutdown = fail_request_shutdown
+        self.start_called = False
         self.started = False
         self.stopped = False
+        self.request_shutdown_calls = 0
         self.stop_deadlines: list[float | None] = []
         self._shutdown = threading.Event()
         self._wake = threading.Event()
         self._crash: BaseException | None = None
 
     def start(self) -> None:
+        self.start_called = True
+        if self.start_gate is not None:
+            self.start_gate.pass_through()
         if self.fail_start:
             raise RuntimeError(f"start failed for {self.spec.stream_name}")
         self.started = True
@@ -52,7 +73,10 @@ class _FakeBridge:
         self._wake.set()
 
     def request_shutdown(self) -> None:
+        self.request_shutdown_calls += 1
         self._shutdown.set()
+        if self.fail_request_shutdown:
+            raise RuntimeError("request_shutdown failed")
 
     def stop(self, *, deadline: float | None = None) -> None:
         self.stop_deadlines.append(deadline)
@@ -71,14 +95,21 @@ class _Factory:
         self.fail_start_for: set[str] = set()
         self.hang_stop = threading.Event()
         self.hang_for: set[str] = set()
+        self.factory_gates: dict[str, _Gate] = {}
+        self.start_gates: dict[str, _Gate] = {}
+        self.fail_request_shutdown_for: set[str] = set()
 
     def __call__(self, spec: StreamSpec) -> _FakeBridge:
+        if spec.stream_name in self.factory_gates:
+            self.factory_gates[spec.stream_name].pass_through()
         if spec.stream_name in self.fail_factory_for:
             raise RuntimeError(f"factory failed for {spec.stream_name}")
         bridge = _FakeBridge(
             spec,
             fail_start=spec.stream_name in self.fail_start_for,
             hang_stop=self.hang_stop if spec.stream_name in self.hang_for else None,
+            start_gate=self.start_gates.get(spec.stream_name),
+            fail_request_shutdown=spec.stream_name in self.fail_request_shutdown_for,
         )
         self.bridges[spec.stream_name] = bridge
         return bridge
@@ -113,6 +144,8 @@ def factory() -> Iterator[_Factory]:
     f = _Factory()
     yield f
     f.hang_stop.set()
+    for gate in (*f.factory_gates.values(), *f.start_gates.values()):
+        gate.release.set()
 
 
 def _supervisor(
@@ -375,3 +408,141 @@ class _UnvalidatedResolver:
 
     def resolve(self) -> tuple[StreamSpec, ...]:
         return self._specs
+
+
+def _in_thread(fn: Callable[[], None]) -> tuple[threading.Thread, list[BaseException]]:
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, errors
+
+
+def test_stop_waits_for_start_in_flight_and_tears_down_under_shared_deadline(
+    factory: _Factory,
+) -> None:
+    gate = _Gate()
+    factory.start_gates["b"] = gate
+    sup = _supervisor(factory, A)
+    sup.start()
+    adder, add_errors = _in_thread(lambda: sup.add_worker(B))
+    assert gate.entered.wait(2)
+
+    deadline = time.monotonic() + 5.0
+    stopper, stop_errors = _in_thread(lambda: sup.stop(deadline=deadline))
+    time.sleep(0.1)
+    # stop() must not report completion while a start still holds a bridge.
+    assert stopper.is_alive()
+
+    gate.release.set()
+    stopper.join(3)
+    adder.join(3)
+    assert not stopper.is_alive()
+    assert stop_errors == []
+    assert len(add_errors) == 1
+    assert isinstance(add_errors[0], RuntimeError)
+    assert "shutting down" in str(add_errors[0])
+    late = factory.bridges["b"]
+    assert late.stopped is True
+    assert late.stop_deadlines == [deadline]
+    assert sup.health().workers == ()
+
+
+def test_in_flight_start_never_starts_bridge_after_shutdown(
+    factory: _Factory,
+) -> None:
+    gate = _Gate()
+    factory.factory_gates["b"] = gate
+    sup = _supervisor(factory, A)
+    sup.start()
+    adder, add_errors = _in_thread(lambda: sup.add_worker(B))
+    assert gate.entered.wait(2)
+    sup.request_shutdown()
+    gate.release.set()
+    adder.join(3)
+    assert len(add_errors) == 1
+    assert factory.bridges["b"].start_called is False
+    sup.stop()
+    assert sup.health().workers == ()
+
+
+def test_stop_times_out_when_in_flight_start_never_resolves(
+    factory: _Factory,
+) -> None:
+    gate = _Gate()
+    factory.start_gates["b"] = gate
+    sup = _supervisor(factory, A)
+    sup.start()
+    _in_thread(lambda: sup.add_worker(B))
+    assert gate.entered.wait(2)
+    began = time.monotonic()
+    with pytest.raises(TimeoutError, match="b"):
+        sup.stop(deadline=time.monotonic() + 0.2)
+    assert time.monotonic() - began < 1.5
+    gate.release.set()
+
+
+def test_remove_worker_cancels_in_flight_start(factory: _Factory) -> None:
+    gate = _Gate()
+    factory.start_gates["b"] = gate
+    sup = _supervisor(factory, A)
+    sup.start()
+    try:
+        adder, add_errors = _in_thread(lambda: sup.add_worker(B))
+        assert gate.entered.wait(2)
+        remover, remove_errors = _in_thread(lambda: sup.remove_worker(("src", "b")))
+        time.sleep(0.1)
+        assert remover.is_alive()
+
+        gate.release.set()
+        remover.join(3)
+        adder.join(3)
+        assert not remover.is_alive()
+        assert remove_errors == []
+        assert len(add_errors) == 1
+        assert isinstance(add_errors[0], RuntimeError)
+        assert "cancelled" in str(add_errors[0])
+        assert factory.bridges["b"].stopped is True
+        assert [w.stream_name for w in sup.health().workers] == ["a"]
+        assert "bridge-worker-b" not in {t.name for t in threading.enumerate()}
+        # The key is free again once the cancelled start has rolled back.
+        factory.start_gates.clear()
+        sup.add_worker(B)
+        assert sup.health().running_count == 2
+    finally:
+        sup.stop()
+
+
+def test_remove_worker_times_out_if_in_flight_start_does_not_abort(
+    factory: _Factory,
+) -> None:
+    gate = _Gate()
+    factory.start_gates["b"] = gate
+    sup = _supervisor(factory, A, timeout=0.2)
+    sup.start()
+    _in_thread(lambda: sup.add_worker(B))
+    assert gate.entered.wait(2)
+    began = time.monotonic()
+    with pytest.raises(TimeoutError, match="b"):
+        sup.remove_worker(("src", "b"))
+    assert time.monotonic() - began < 1.5
+    gate.release.set()
+
+
+def test_request_shutdown_continues_past_failing_bridge(factory: _Factory) -> None:
+    factory.fail_request_shutdown_for = {"a"}
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    try:
+        sup.request_shutdown()
+        assert factory.bridges["a"].request_shutdown_calls == 1
+        assert factory.bridges["b"].request_shutdown_calls == 1
+    finally:
+        factory.bridges["a"].fail_request_shutdown = False
+        sup.stop()
