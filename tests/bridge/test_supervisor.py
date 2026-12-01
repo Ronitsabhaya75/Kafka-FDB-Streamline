@@ -39,12 +39,14 @@ class _FakeBridge:
         hang_stop: threading.Event | None = None,
         start_gate: _Gate | None = None,
         fail_request_shutdown: bool = False,
+        stop_error: BaseException | None = None,
     ) -> None:
         self.spec = spec
         self.fail_start = fail_start
         self.hang_stop = hang_stop
         self.start_gate = start_gate
         self.fail_request_shutdown = fail_request_shutdown
+        self.stop_error = stop_error
         self.start_called = False
         self.started = False
         self.stopped = False
@@ -83,6 +85,8 @@ class _FakeBridge:
         self.request_shutdown()
         if self.hang_stop is not None:
             self.hang_stop.wait(30)
+        if self.stop_error is not None:
+            raise self.stop_error
         self.stopped = True
 
 
@@ -98,6 +102,7 @@ class _Factory:
         self.factory_gates: dict[str, _Gate] = {}
         self.start_gates: dict[str, _Gate] = {}
         self.fail_request_shutdown_for: set[str] = set()
+        self.stop_error_for: dict[str, BaseException] = {}
 
     def __call__(self, spec: StreamSpec) -> _FakeBridge:
         if spec.stream_name in self.factory_gates:
@@ -110,6 +115,7 @@ class _Factory:
             hang_stop=self.hang_stop if spec.stream_name in self.hang_for else None,
             start_gate=self.start_gates.get(spec.stream_name),
             fail_request_shutdown=spec.stream_name in self.fail_request_shutdown_for,
+            stop_error=self.stop_error_for.get(spec.stream_name),
         )
         self.bridges[spec.stream_name] = bridge
         return bridge
@@ -247,6 +253,9 @@ def test_run_failure_isolated_to_one_worker(factory: _Factory) -> None:
         assert health.running_count == 1
         assert health.ready is False
         assert factory.bridges["b"].stopped is False
+        # A's fault must not drive B's shutdown, stop or ack paths.
+        assert factory.bridges["b"].request_shutdown_calls == 0
+        assert factory.bridges["b"].stop_deadlines == []
     finally:
         sup.stop()
 
@@ -546,3 +555,68 @@ def test_request_shutdown_continues_past_failing_bridge(factory: _Factory) -> No
     finally:
         factory.bridges["a"].fail_request_shutdown = False
         sup.stop()
+
+
+def test_timed_out_teardown_stays_registered_and_blocks_readd(
+    factory: _Factory,
+) -> None:
+    factory.stop_error_for = {"a": TimeoutError("teardown exceeded budget")}
+    sup = _supervisor(factory, A, B)
+    before = set(threading.enumerate())
+    sup.start()
+    try:
+        run_threads = [
+            t
+            for t in set(threading.enumerate()) - before
+            if t.name == "bridge-worker-a"
+        ]
+        assert len(run_threads) == 1
+        with pytest.raises(TimeoutError):
+            sup.remove_worker(("src", "a"))
+        bridge = factory.bridges["a"]
+        # run() has exited, so only the bridge teardown outcome marks it stuck.
+        _wait_until(lambda: not any(t.is_alive() for t in run_threads))
+        by_name = {w.stream_name: w for w in sup.health().workers}
+        assert by_name["a"].state is WorkerState.UNHEALTHY
+        assert by_name["b"].state is WorkerState.RUNNING
+        assert sup.health().ready is False
+
+        with pytest.raises(ValueError, match="duplicate"):
+            sup.add_worker(A)
+        assert factory.bridges["a"] is bridge
+
+        # Once teardown can finish, a retry removes the handle and frees the key.
+        bridge.stop_error = None
+        factory.stop_error_for.clear()
+        sup.remove_worker(("src", "a"))
+        assert [w.stream_name for w in sup.health().workers] == ["b"]
+        sup.add_worker(A)
+        assert sup.health().running_count == 2
+    finally:
+        sup.stop()
+
+
+def test_stop_surfaces_timed_out_teardown_and_keeps_worker(
+    factory: _Factory,
+) -> None:
+    factory.stop_error_for = {"a": TimeoutError("teardown exceeded budget")}
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    with pytest.raises(TimeoutError, match="a"):
+        sup.stop()
+    assert [w.stream_name for w in sup.health().workers] == ["a"]
+    assert sup.health().workers[0].state is WorkerState.UNHEALTHY
+    assert factory.bridges["b"].stopped is True
+    factory.bridges["a"].stop_error = None
+    sup.stop()
+    assert sup.health().workers == ()
+
+
+def test_non_timeout_stop_failure_still_drops_worker(factory: _Factory) -> None:
+    factory.stop_error_for = {"a": RuntimeError("close failed")}
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    with pytest.raises(RuntimeError, match="close failed"):
+        sup.remove_worker(("src", "a"))
+    assert [w.stream_name for w in sup.health().workers] == ["b"]
+    sup.stop()
