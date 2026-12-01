@@ -74,9 +74,9 @@ disjoint from the text-led pod keys.
 | `(stream_name, "hb")` | 8-byte little-endian counter | renew, via `tr.add` |
 | pod heartbeat, pod name | see [Pool runtime](#pool-runtime) | renew; name once at pod start |
 
-- **Owner record v2.** `owner_id` is 16 random bytes per claim attempt, or `None` after a
-  release. `pod_name` is display-only and never compared. Each claim raises the epoch by
-  one. Release keeps it, and it never decreases.
+- **Owner record v2.** `owner_id` is 16 random bytes per claim, reused by its retries,
+  or `None` after a release. `pod_name` is display-only and never compared. Each claim
+  raises the epoch by one. Release keeps it, and it never decreases.
 - **Heartbeat.** A missing key reads as 0, and nothing clears it. Watchers compare
   `(owner record, heartbeat)` on their own monotonic clocks. The store holds no wall-clock
   time.
@@ -92,11 +92,14 @@ disjoint from the text-led pod keys.
   streams.
 - **Removed streams** keep their records. Cleanup is operator tooling.
 
-A successful claim returns an immutable `Lease(stream_name, epoch, owner_id)`.
-`CheckpointStore.save()`, `load()` and `verify_owner()` take it explicitly. There is no
-per-process `claim()` or `_owners` cache. The fence compares `(epoch, owner_id)`
-and nothing else. The save transaction neither reads nor bumps the heartbeat. `load()` is
-always fenced, and there is no unfenced peek.
+A successful claim returns `Claimed(lease, started)`, holding an immutable
+`Lease(stream_name, epoch, owner_id)`. `CheckpointStore.save()`, `load()` and
+`verify_owner()` take the lease explicitly. The fence compares a v2 record's
+`(epoch, owner_id)` and nothing else; a v1 record under a lease fences. The save
+transaction neither reads nor bumps the heartbeat. The target, once the runtime slice
+switches callers, has no per-process `claim()` or `_owners` cache and an always-fenced
+`load()`. Until then the store keeps its no-lease path (`claim()`, `_owners`, `load()`
+fenced only after a process claim) unchanged beside the lease fence.
 
 ## Lease transactions
 
@@ -105,19 +108,21 @@ priority: a throttled release degrades to a drop, and the lease goes stale 1 s l
 Pod-heartbeat GC runs at `priority_batch`, since it is idempotent and has no deadline.
 
 **Claim.** A non-snapshot read of the owner record and heartbeat. The watcher proceeds
-only if `owner_id` is `None` (released) or `(owner record, heartbeat)` still equals the
-value it saw go stale. Otherwise the stream is not claimed. The claim writes
-`(2, epoch + 1, new owner_id, pod_name)` and leaves the heartbeat alone. A retry that
-reads its own `owner_id` reports success. The claim has a 1 s total timeout and a retry
-limit of 5. Any failure, `commit_unknown_result` included, means not claimed, and the pod
-keeps watching. A claim that committed without the claimer knowing goes stale and is
-re-claimed under a new owner ID. The non-snapshot heartbeat read makes a claim that races
-a live renew conflict and abort.
+only if the owner record is absent, `owner_id` is `None` (released), or `(owner record,
+heartbeat)` still equals the value it saw go stale. Otherwise the stream is not claimed.
+The claim writes `(2, epoch + 1, new owner_id, pod_name)` and leaves the heartbeat
+alone. A retry that reads its own `owner_id` reports success. The claim has a 1 s total
+timeout and a retry limit of 5. `commit_unknown_result` is retried like any retryable
+error. Any other failure, or exhausting the timeout or retries, means not claimed, and
+the pod keeps watching. A claim that committed without the claimer knowing goes stale
+and is re-claimed under a new owner ID. The non-snapshot heartbeat read makes a claim
+that races a live renew conflict and abort.
 
 A successful claim counts as the tenure's first renew. The pre-GRV start of the attempt
-that committed anchors the self-drop deadline. This is safe because no watcher sees the
-new owner record before that commit. Claim therefore runs its own retry loop that records
-each attempt's start, rather than `run_transaction()`.
+that committed anchors the self-drop deadline; a retry that finds its own `owner_id`
+anchors at the earliest attempt that may have committed. This is safe because no watcher
+sees the new owner record before that commit. Claim therefore runs its own retry loop
+that records each attempt's start, rather than `run_transaction()`.
 
 **Renew.** One transaction per pod covers all its leases plus its pod heartbeat. It takes
 a snapshot read of each owner record and calls `tr.add(hb, 1)` for each one that still
@@ -128,9 +133,13 @@ one tick late, and the save fence covers that tick.
 
 Renew runs its own transaction loop, not `run_transaction()`. It retries without limit
 and retries `commit_unknown_result`, since a double bump is harmless. Each attempt's
-timeout runs to the current deadline, `last_ok_start` + self-drop. On success, the
-attempt's pre-GRV start becomes the new `last_ok_start`. The next tick starts after the
-attempt returns. A failed renew drops nothing by itself. The deadline does.
+timeout runs to the current deadline, `last_ok_start` + self-drop, taking the earliest
+across the pod's leases. Leases past their deadline are dropped between attempts. Every
+tick is also bounded at its start + self-drop, which matters only with no leases. Each
+attempt creates its transaction before sampling its pre-GRV start, and one whose commit
+returns after its deadline counts as failed. On success, the attempt's pre-GRV start
+becomes the new `last_ok_start`. The next tick starts after the attempt returns. A
+failed renew drops nothing by itself. The deadline does.
 
 **Release.** Conditional on the owner record still naming our `(epoch, owner_id)`. It sets
 `owner_id` to `None` and keeps the epoch, so it is idempotent. It has a 1 s total timeout
@@ -171,8 +180,14 @@ them.
 
 The invariant is that no watcher takes over earlier than stale after the leader's last
 renew start. A leader that self-drops on time therefore has the stop budget to stop
-consuming. The deadline anchor sits before the GRV, never at commit acknowledgement. A
-slow commit reply would otherwise stretch the leader's belief past a watcher's takeover.
+consuming. A renew attempt times out by `last_ok_start` + self-drop, before any
+watcher's earliest claim at `last_ok_start` + stale, and an attempt whose commit returns
+after that deadline counts as failed. A renew therefore cannot be reported renewed after
+a racing claim commits. Its commit may still land late (within FDB's ~5 s transaction
+lifetime); that only delays takeover, and the save fence is the backstop. This assumes
+pods' monotonic clocks run at equal rates; their offsets are irrelevant. The deadline
+anchor sits before the GRV, never at commit acknowledgement. A slow commit reply would
+otherwise stretch the leader's belief past a watcher's takeover.
 [Pool runtime](#pool-runtime) covers pod-heartbeat join and leave, shedding and the
 claim-delay formula.
 

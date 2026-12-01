@@ -88,3 +88,6 @@ addopts = [
   # Manual smoke script: imports fdb and needs a live cluster.
   "--ignore=tests/test_cdc_e2e.py",
 ]
+
+[tool.coverage.report]
+exclude_also = ["if TYPE_CHECKING:"]

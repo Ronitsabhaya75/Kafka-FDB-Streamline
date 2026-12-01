@@ -341,7 +341,12 @@ jobs:
               echo "=== Running Durable Bridge Tests ==="
               PYTHONPATH=/workspace:/workspace/src:/workspace/protobuf/gen \
               python3 -m pytest \
-                tests/bridge/ tests/cdc/test_checkpoint*.py \
-                --cov=fdb_kafka_bridge.cdc.checkpoint --cov-branch \
-                --cov-report=term-missing --cov-fail-under=100 -v
+                tests/bridge/ tests/cdc/test_checkpoint*.py tests/cdc/test_lease*.py \
+                --cov=fdb_kafka_bridge.cdc.checkpoint --cov=fdb_kafka_bridge.cdc.lease \
+                --cov-branch \
+                --cov-report=term-missing --cov-fail-under=100 -v \
+                --junitxml=/tmp/durable.xml
+
+              # Live cases skip silently without the env flags, and pytest exits 0.
+              python3 scripts/require_no_skips.py /tmp/durable.xml
             '
