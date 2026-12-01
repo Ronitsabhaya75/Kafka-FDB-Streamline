@@ -224,3 +224,42 @@ def test_signal_during_resumed_start_returns_clean_exit(
     deps.producer.close.assert_called_once()
     deps.client.close.assert_called_once()
     assert signal.getsignal(getattr(signal, sig)) == previous
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_signal_during_fdb_startup_before_listener_returns_clean_exit(sig: str) -> None:
+    """SIGTERM during checkpoint claim still exits 0 before listener.start().
+
+    stop() can race while _listener is still None and skip cancel_pending().
+    The worker must arm _stopping after assignment so a lagging read version
+    cannot burn resume_timeout_seconds into CDCInvalidCursorError (exit 3).
+    """
+    import os
+    import signal
+
+    from fdb_kafka_bridge.bridge.cli import main
+
+    deps = _wiring()
+    consumer = deps.client.resume_cdc_consumer.return_value
+    previous = signal.getsignal(getattr(signal, sig))
+    # Stay behind the resumed cursor so an uncancelled wait would time out.
+    deps.client.get_read_version.return_value = 9
+
+    def resolve(_key_range: object) -> tuple[CheckpointCursor, bool]:
+        os.kill(os.getpid(), getattr(signal, sig))
+        assert deps.bridge._shutdown_requested.wait(2)
+        return CheckpointCursor(1, 10), False
+
+    with (
+        patch.object(deps.bridge, "_resolve_fdb_startup", side_effect=resolve),
+        patch("fdb_kafka_bridge.bridge.cli.Bridge", return_value=deps.bridge),
+    ):
+        assert main(["--stream-name", "s"]) == 0
+
+    deps.client.resume_cdc_consumer.assert_called_once_with(CheckpointCursor(1, 10))
+    consumer.acknowledge.assert_not_called()
+    consumer.consume.assert_not_called()
+    consumer.close.assert_called_once()
+    deps.producer.close.assert_called_once()
+    deps.client.close.assert_called_once()
+    assert signal.getsignal(getattr(signal, sig)) == previous
