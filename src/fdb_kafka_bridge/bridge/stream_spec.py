@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -68,9 +69,14 @@ def validate_stream_spec(spec: StreamSpec) -> None:
 def validate_stream_specs(specs: Sequence[StreamSpec]) -> None:
     """Validate a collection of stream specifications for cross-stream conflicts.
 
+    Key ranges and ``cursor_file`` paths are checked across all specs regardless
+    of ``source_id``: one supervisor drives a single FDB cluster, so
+    ``source_id`` is a label and cannot isolate two streams over the same keys.
+
     Raises:
         ValueError: On per-spec validation failure or duplicate identity, names,
-            transactional IDs, or overlapping key ranges within the same source.
+            transactional IDs, normalized cursor file paths, or overlapping key
+            ranges.
     """
     for spec in specs:
         validate_stream_spec(spec)
@@ -78,7 +84,7 @@ def validate_stream_specs(specs: Sequence[StreamSpec]) -> None:
     seen_keys: dict[StreamKey, StreamSpec] = {}
     seen_stream_names: dict[str, StreamSpec] = {}
     seen_transactional_ids: dict[str, StreamSpec] = {}
-    by_source: dict[str, list[StreamSpec]] = {}
+    seen_cursor_files: dict[str, StreamSpec] = {}
 
     for spec in specs:
         key = stream_key(spec)
@@ -111,16 +117,26 @@ def validate_stream_specs(specs: Sequence[StreamSpec]) -> None:
                 )
             seen_transactional_ids[tx_id] = spec
 
-        by_source.setdefault(spec.source_id, []).append(spec)
+        if spec.cursor_file is not None and spec.cursor_file.strip():
+            # Workers share the "<path>.tmp" staging file, so equal paths would
+            # race on the atomic replace and clobber each other's cursor.
+            cursor_path = os.path.abspath(spec.cursor_file)
+            if cursor_path in seen_cursor_files:
+                other = seen_cursor_files[cursor_path]
+                raise ValueError(
+                    f"cursor_file {cursor_path!r} is not unique: "
+                    f"used by stream_name={other.stream_name!r} and "
+                    f"stream_name={spec.stream_name!r}"
+                )
+            seen_cursor_files[cursor_path] = spec
 
-    for source_id, group in by_source.items():
-        for i, a in enumerate(group):
-            for b in group[i + 1 :]:
-                if _ranges_overlap(a, b):
-                    raise ValueError(
-                        f"overlapping key ranges for source_id={source_id!r}: "
-                        f"stream_name={a.stream_name!r} "
-                        f"[{a.begin_key!r}, {a.end_key!r}) and "
-                        f"stream_name={b.stream_name!r} "
-                        f"[{b.begin_key!r}, {b.end_key!r})"
-                    )
+    for i, a in enumerate(specs):
+        for b in specs[i + 1 :]:
+            if _ranges_overlap(a, b):
+                raise ValueError(
+                    f"overlapping key ranges across specs: "
+                    f"source_id={a.source_id!r} stream_name={a.stream_name!r} "
+                    f"[{a.begin_key!r}, {a.end_key!r}) and "
+                    f"source_id={b.source_id!r} stream_name={b.stream_name!r} "
+                    f"[{b.begin_key!r}, {b.end_key!r})"
+                )

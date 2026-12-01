@@ -79,7 +79,8 @@ Single-stream CLI remains unchanged. The supervisor is an additive entrypoint.
 2. Supervisor validates:
    - unique `(source_id, stream_name)`
    - unique native stream identity (`stream_name` for now; stronger identity wiring when available)
-   - no overlapping half-open CDC ranges `[begin_key, end_key)`
+   - no overlapping half-open CDC ranges `[begin_key, end_key)` across all specs, regardless of `source_id` (one supervisor talks to one FDB cluster)
+   - unique non-empty `cursor_file` paths (normalized)
    - unique non-empty `transactional_id` values when transactional mode is used
 3. For each spec: build `BridgeConfig` → `Bridge.start()` → spawn thread for `Bridge.run()` → register handle as `running`.
 4. Any failure in this phase stops and joins already-started workers, then fails supervisor start. No half-up process.
@@ -100,7 +101,7 @@ Single-stream CLI remains unchanged. The supervisor is an additive entrypoint.
 ### Dynamic add / remove
 
 - `add_worker(spec)`: validate against the live registry, then start and register.
-- `remove_worker(key)`: stop that `Bridge` under a share of the remaining global budget (or a documented per-call timeout), join its thread, drop from registry.
+- `remove_worker(key)`: stop that `Bridge` under a share of the remaining global budget (or a documented per-call timeout), join its thread, drop from registry. If teardown times out the worker stays registered as `unhealthy` (no re-add of that identity) until a retry completes.
 - 0.2.0 does not require a config file watcher; add/remove via supervisor API is enough.
 
 ### Global shutdown (SIGINT / SIGTERM)

@@ -44,7 +44,9 @@ Validation (`validate_stream_specs`):
 
 - Unique `(source_id, stream_name)` and unique `stream_name`
 - Unique non-`None` `transactional_id` values
-- No overlapping ranges within the same `source_id`
+- No overlapping ranges across all specs, regardless of `source_id` (one supervisor
+  talks to one FDB cluster, so `source_id` is a label, not an isolation boundary)
+- Unique non-empty `cursor_file` paths (compared after `os.path.abspath`)
 - Exactly one of `cursor_file` / `checkpoint_path`
 
 ---
@@ -71,6 +73,10 @@ directory APIs directly.
   running; aggregate `ready` is false.
 - **Shutdown:** one absolute deadline for `request_shutdown` / `stop` / joins across
   all workers (SIGINT/SIGTERM via `streamline-supervisor`).
+- **Timed-out teardown:** if `bridge.stop` raises `TimeoutError` or the worker thread
+  outlives the deadline, the worker stays registered as `unhealthy`, so the stream
+  cannot be re-added while its listener, producer or transactional id may still be
+  live. Retry `remove_worker` / `stop` to finish teardown.
 
 Single-stream `streamline-daemon` is unchanged.
 
