@@ -1,4 +1,4 @@
-"""Stream specification resolution for static config and future Directory Layer sources."""
+"""Stream specification resolution for static and Directory Layer sources."""
 
 from __future__ import annotations
 
