@@ -19,6 +19,19 @@ from fdb_kafka_bridge.bridge.pipeline import (
     BridgePipeline,
     Checkpoint,
 )
+from fdb_kafka_bridge.bridge.resolver import StaticConfigResolver, StreamResolver
+from fdb_kafka_bridge.bridge.stream_spec import StreamSpec
+from fdb_kafka_bridge.bridge.supervisor import (
+    StreamSupervisor,
+    SupervisorHealth,
+    WorkerHealth,
+    WorkerState,
+)
+from fdb_kafka_bridge.bridge.supervisor_config import (
+    SupervisorConfig,
+    bridge_config_for_spec,
+    supervisor_from_dict,
+)
 
 __all__ = [
     "Bridge",
@@ -30,5 +43,15 @@ __all__ = [
     "FDBConfig",
     "KafkaConfig",
     "PipelineConfig",
+    "StaticConfigResolver",
+    "StreamResolver",
+    "StreamSpec",
+    "StreamSupervisor",
+    "SupervisorConfig",
+    "SupervisorHealth",
+    "WorkerHealth",
+    "WorkerState",
+    "bridge_config_for_spec",
     "from_dict",
+    "supervisor_from_dict",
 ]
