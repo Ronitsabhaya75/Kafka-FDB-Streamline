@@ -1,0 +1,377 @@
+"""Tests for StreamSupervisor lifecycle, health and bounded shutdown."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable, Iterator
+
+import pytest
+
+from fdb_kafka_bridge.bridge.resolver import StaticConfigResolver
+from fdb_kafka_bridge.bridge.stream_spec import StreamSpec
+from fdb_kafka_bridge.bridge.supervisor import (
+    StreamSupervisor,
+    WorkerState,
+)
+
+
+class _FakeBridge:
+    """Event-driven stand-in for ``Bridge`` with controllable failure modes."""
+
+    def __init__(
+        self,
+        spec: StreamSpec,
+        *,
+        fail_start: bool = False,
+        hang_stop: threading.Event | None = None,
+    ) -> None:
+        self.spec = spec
+        self.fail_start = fail_start
+        self.hang_stop = hang_stop
+        self.started = False
+        self.stopped = False
+        self.stop_deadlines: list[float | None] = []
+        self._shutdown = threading.Event()
+        self._wake = threading.Event()
+        self._crash: BaseException | None = None
+
+    def start(self) -> None:
+        if self.fail_start:
+            raise RuntimeError(f"start failed for {self.spec.stream_name}")
+        self.started = True
+
+    def run(self) -> None:
+        while not self._shutdown.is_set():
+            self._wake.wait(0.01)
+            if self._crash is not None:
+                raise self._crash
+
+    def crash(self, exc: BaseException) -> None:
+        self._crash = exc
+        self._wake.set()
+
+    def request_shutdown(self) -> None:
+        self._shutdown.set()
+
+    def stop(self, *, deadline: float | None = None) -> None:
+        self.stop_deadlines.append(deadline)
+        self.request_shutdown()
+        if self.hang_stop is not None:
+            self.hang_stop.wait(30)
+        self.stopped = True
+
+
+class _Factory:
+    """Records the bridges it builds; optionally fails for chosen streams."""
+
+    def __init__(self) -> None:
+        self.bridges: dict[str, _FakeBridge] = {}
+        self.fail_factory_for: set[str] = set()
+        self.fail_start_for: set[str] = set()
+        self.hang_stop = threading.Event()
+        self.hang_for: set[str] = set()
+
+    def __call__(self, spec: StreamSpec) -> _FakeBridge:
+        if spec.stream_name in self.fail_factory_for:
+            raise RuntimeError(f"factory failed for {spec.stream_name}")
+        bridge = _FakeBridge(
+            spec,
+            fail_start=spec.stream_name in self.fail_start_for,
+            hang_stop=self.hang_stop if spec.stream_name in self.hang_for else None,
+        )
+        self.bridges[spec.stream_name] = bridge
+        return bridge
+
+
+def _spec(name: str, begin: bytes, end: bytes) -> StreamSpec:
+    return StreamSpec(
+        source_id="src",
+        stream_name=name,
+        begin_key=begin,
+        end_key=end,
+        topic=f"t-{name}",
+        cursor_file=f"/tmp/{name}.json",
+    )
+
+
+A = _spec("a", b"a", b"m")
+B = _spec("b", b"m", b"z")
+
+
+def _wait_until(predicate: Callable[[], bool], timeout: float = 2.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError("condition not met in time")
+
+
+@pytest.fixture
+def factory() -> Iterator[_Factory]:
+    f = _Factory()
+    yield f
+    f.hang_stop.set()
+
+
+def _supervisor(
+    factory: _Factory, *specs: StreamSpec, timeout: float = 2.0
+) -> StreamSupervisor:
+    return StreamSupervisor(
+        StaticConfigResolver(specs),
+        bridge_factory=factory,
+        shutdown_timeout_seconds=timeout,
+    )
+
+
+def test_start_runs_two_workers_ready(factory: _Factory) -> None:
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    try:
+        health = sup.health()
+        assert health.running_count == 2
+        assert health.unhealthy_count == 0
+        assert health.ready is True
+        assert {(w.source_id, w.stream_name) for w in health.workers} == {
+            ("src", "a"),
+            ("src", "b"),
+        }
+        assert all(w.state is WorkerState.RUNNING for w in health.workers)
+        assert all(w.error is None for w in health.workers)
+        names = {t.name for t in threading.enumerate()}
+        assert {"bridge-worker-a", "bridge-worker-b"} <= names
+    finally:
+        sup.stop()
+
+
+def test_empty_supervisor_is_not_ready(factory: _Factory) -> None:
+    sup = _supervisor(factory)
+    sup.start()
+    assert sup.health().ready is False
+    sup.stop()
+
+
+def test_duplicate_add_worker_rejected(factory: _Factory) -> None:
+    sup = _supervisor(factory, A)
+    sup.start()
+    try:
+        with pytest.raises(ValueError, match="duplicate"):
+            sup.add_worker(A)
+        assert sup.health().running_count == 1
+    finally:
+        sup.stop()
+
+
+def test_overlapping_add_worker_rejected(factory: _Factory) -> None:
+    sup = _supervisor(factory, A)
+    sup.start()
+    try:
+        with pytest.raises(ValueError, match="overlapping"):
+            sup.add_worker(_spec("c", b"k", b"p"))
+        assert sup.health().running_count == 1
+        assert "c" not in factory.bridges
+    finally:
+        sup.stop()
+
+
+def test_factory_failure_on_second_worker_rolls_back_first(
+    factory: _Factory,
+) -> None:
+    factory.fail_factory_for = {"b"}
+    sup = _supervisor(factory, A, B)
+    with pytest.raises(RuntimeError, match="factory failed for b"):
+        sup.start()
+    first = factory.bridges["a"]
+    assert first.stopped is True
+    assert sup.health().workers == ()
+    _wait_until(
+        lambda: "bridge-worker-a" not in {t.name for t in threading.enumerate()}
+    )
+
+
+def test_bridge_start_failure_rolls_back_first(factory: _Factory) -> None:
+    factory.fail_start_for = {"b"}
+    sup = _supervisor(factory, A, B)
+    with pytest.raises(RuntimeError, match="start failed for b"):
+        sup.start()
+    assert factory.bridges["a"].stopped is True
+    assert sup.health().workers == ()
+
+
+def test_run_failure_isolated_to_one_worker(factory: _Factory) -> None:
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    try:
+        factory.bridges["a"].crash(RuntimeError("boom"))
+        _wait_until(lambda: sup.health().unhealthy_count == 1)
+        health = sup.health()
+        by_name = {w.stream_name: w for w in health.workers}
+        assert by_name["a"].state is WorkerState.UNHEALTHY
+        assert by_name["a"].error is not None and "boom" in by_name["a"].error
+        assert by_name["b"].state is WorkerState.RUNNING
+        assert by_name["b"].error is None
+        assert health.running_count == 1
+        assert health.ready is False
+        assert factory.bridges["b"].stopped is False
+    finally:
+        sup.stop()
+
+
+def test_clean_run_return_marks_stopped(factory: _Factory) -> None:
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    try:
+        factory.bridges["a"].request_shutdown()
+        _wait_until(
+            lambda: any(
+                w.state is WorkerState.STOPPED and w.stream_name == "a"
+                for w in sup.health().workers
+            )
+        )
+        assert sup.health().ready is False
+    finally:
+        sup.stop()
+
+
+def test_stop_joins_within_deadline(factory: _Factory) -> None:
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    deadline = time.monotonic() + 1.0
+    sup.stop(deadline=deadline)
+    for bridge in factory.bridges.values():
+        assert bridge.stopped is True
+        # One shared deadline, not per-worker budgets.
+        assert bridge.stop_deadlines == [deadline]
+    assert sup.health().workers == ()
+    names = {t.name for t in threading.enumerate()}
+    assert "bridge-worker-a" not in names
+    assert "bridge-worker-b" not in names
+
+
+def test_stop_is_idempotent(factory: _Factory) -> None:
+    sup = _supervisor(factory, A)
+    sup.start()
+    sup.stop()
+    sup.stop()
+
+
+def test_hanging_stop_raises_timeout(factory: _Factory) -> None:
+    factory.hang_for = {"b"}
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    began = time.monotonic()
+    with pytest.raises(TimeoutError, match="b"):
+        sup.stop(deadline=time.monotonic() + 0.2)
+    assert time.monotonic() - began < 1.5
+    factory.hang_stop.set()
+    sup.stop()
+
+
+def test_default_stop_deadline_uses_shutdown_timeout(factory: _Factory) -> None:
+    factory.hang_for = {"a"}
+    sup = _supervisor(factory, A, timeout=0.2)
+    sup.start()
+    began = time.monotonic()
+    with pytest.raises(TimeoutError):
+        sup.stop()
+    assert time.monotonic() - began < 1.5
+
+
+def test_remove_worker_drops_handle(factory: _Factory) -> None:
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    try:
+        sup.remove_worker(("src", "a"))
+        assert factory.bridges["a"].stopped is True
+        health = sup.health()
+        assert [w.stream_name for w in health.workers] == ["b"]
+        assert health.ready is True
+        sup.add_worker(A)
+        assert sup.health().running_count == 2
+    finally:
+        sup.stop()
+
+
+def test_remove_unknown_worker_raises(factory: _Factory) -> None:
+    sup = _supervisor(factory, A)
+    sup.start()
+    try:
+        with pytest.raises(KeyError):
+            sup.remove_worker(("src", "nope"))
+    finally:
+        sup.stop()
+
+
+def test_add_worker_after_start_registers(factory: _Factory) -> None:
+    sup = _supervisor(factory, A)
+    sup.start()
+    try:
+        sup.add_worker(B)
+        assert sup.health().running_count == 2
+    finally:
+        sup.stop()
+
+
+def test_add_worker_failure_leaves_no_registration(factory: _Factory) -> None:
+    factory.fail_start_for = {"b"}
+    sup = _supervisor(factory, A)
+    sup.start()
+    try:
+        with pytest.raises(RuntimeError, match="start failed for b"):
+            sup.add_worker(B)
+        assert [w.stream_name for w in sup.health().workers] == ["a"]
+        assert sup.health().ready is True
+    finally:
+        sup.stop()
+
+
+def test_add_worker_after_request_shutdown_rejected(factory: _Factory) -> None:
+    sup = _supervisor(factory, A)
+    sup.start()
+    try:
+        sup.request_shutdown()
+        with pytest.raises(RuntimeError, match="shutting down"):
+            sup.add_worker(B)
+        assert "b" not in factory.bridges
+    finally:
+        sup.stop()
+
+
+def test_add_worker_after_stop_rejected(factory: _Factory) -> None:
+    sup = _supervisor(factory, A)
+    sup.start()
+    sup.stop()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        sup.add_worker(B)
+
+
+def test_request_shutdown_signals_every_bridge(factory: _Factory) -> None:
+    sup = _supervisor(factory, A, B)
+    sup.start()
+    try:
+        sup.request_shutdown()
+        _wait_until(
+            lambda: all(w.state is WorkerState.STOPPED for w in sup.health().workers)
+        )
+    finally:
+        sup.stop()
+
+
+def test_start_rejects_invalid_resolution(factory: _Factory) -> None:
+    overlap = _spec("c", b"k", b"p")
+    sup = StreamSupervisor(
+        _UnvalidatedResolver((A, overlap)),
+        bridge_factory=factory,
+    )
+    with pytest.raises(ValueError, match="overlapping"):
+        sup.start()
+    assert factory.bridges == {}
+
+
+class _UnvalidatedResolver:
+    def __init__(self, specs: tuple[StreamSpec, ...]) -> None:
+        self._specs = specs
+
+    def resolve(self) -> tuple[StreamSpec, ...]:
+        return self._specs
