@@ -4,7 +4,8 @@ Map of the project's docs. Check here before reading docs wholesale, then open o
 
 | Doc | Read it for |
 |-----|-------------|
-| [`../README.md`](../README.md) | Setup, installation, durable bridge CLI invocation, patched native-client requirement and source-build route. |
+| [`../README.md`](../README.md) | Setup, installation, durable bridge / multi-stream supervisor CLIs, patched native-client requirement and source-build route. |
+| [`assets/streamline-flow.svg`](assets/streamline-flow.svg) | Animated README architecture diagram (FDB → CDC → supervisor → Kafka). |
 | [`../Proposal.md`](../Proposal.md) | Project scope, goals, architecture, sponsor requirements |
 | [`conventions.md`](conventions.md) | Repo layout, branching, code style, local setup (incl. Trello MCP), PR rules |
 | [PR review skill](../.agents/skills/review-streamline-pr/SKILL.md) | Agent workflow for reviewing a pull request and drafting source-linked feedback. |

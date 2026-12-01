@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 440" role="img" aria-labelledby="title desc">
+  <title id="title">Kafka-FDB-Streamline explained</title>
+  <desc id="desc">
+    FoundationDB commits mutations; native CDC exposes one ordered stream per key range;
+    the Stream Supervisor runs one Bridge worker per stream; each worker publishes to Kafka
+    only after serialize, confirm, durable checkpoint, then FDB ack.
+  </desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#9a9a9a"/>
+    </marker>
+  </defs>
+
+  <rect width="1080" height="440" rx="18" fill="#000000"/>
+
+  <text x="540" y="34" text-anchor="middle" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="700">How a change moves from FoundationDB to Kafka</text>
+  <text x="540" y="54" text-anchor="middle" fill="#b0b0b0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Four stages · concurrent streams · per-stream stop-and-wait</text>
+
+  <!-- 1 -->
+  <g transform="translate(32,74)">
+    <rect width="218" height="214" rx="14" fill="#141414" stroke="#5a5a5a" stroke-width="1.5"/>
+    <circle cx="22" cy="26" r="11" fill="#ffffff"/>
+    <text x="22" y="30" text-anchor="middle" fill="#000000" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">1</text>
+    <text x="42" y="24" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="700">FoundationDB</text>
+    <text x="42" y="42" fill="#b0b0b0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">source of truth</text>
+    <line x1="18" y1="56" x2="200" y2="56" stroke="#3a3a3a" stroke-width="1"/>
+    <rect x="29" y="74" width="160" height="30" rx="8" fill="#000000" stroke="#ffffff"/>
+    <text x="109" y="93" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">key / value commits</text>
+    <text x="109" y="136" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Apps write directories.</text>
+    <text x="109" y="156" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Each commit emits</text>
+    <text x="109" y="176" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">ordered mutations.</text>
+  </g>
+
+  <!-- 2 -->
+  <g transform="translate(298,74)">
+    <rect width="218" height="214" rx="14" fill="#141414" stroke="#5a5a5a" stroke-width="1.5"/>
+    <circle cx="22" cy="26" r="11" fill="#ffffff"/>
+    <text x="22" y="30" text-anchor="middle" fill="#000000" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">2</text>
+    <text x="42" y="24" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="700">Native CDC</text>
+    <text x="42" y="42" fill="#b0b0b0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">change feed per range</text>
+    <line x1="18" y1="56" x2="200" y2="56" stroke="#3a3a3a" stroke-width="1"/>
+    <rect x="28" y="74" width="48" height="30" rx="7" fill="#000000" stroke="#ffffff"/>
+    <rect x="85" y="74" width="48" height="30" rx="7" fill="#000000" stroke="#ffffff"/>
+    <rect x="142" y="74" width="48" height="30" rx="7" fill="#000000" stroke="#ffffff"/>
+    <text x="52" y="93" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">A</text>
+    <text x="109" y="93" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">B</text>
+    <text x="166" y="93" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">C</text>
+    <text x="109" y="136" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">One ordered stream</text>
+    <text x="109" y="156" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">per key range, with</text>
+    <text x="109" y="176" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">resume + ack versions.</text>
+  </g>
+
+  <!-- 3 -->
+  <g transform="translate(564,74)">
+    <rect width="218" height="214" rx="14" fill="#141414" stroke="#ffffff" stroke-width="1.75"/>
+    <circle cx="22" cy="26" r="11" fill="#ffffff"/>
+    <text x="22" y="30" text-anchor="middle" fill="#000000" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">3</text>
+    <text x="42" y="24" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="700">Supervisor</text>
+    <text x="42" y="42" fill="#b0b0b0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">one Bridge worker / stream</text>
+    <line x1="18" y1="56" x2="200" y2="56" stroke="#3a3a3a" stroke-width="1"/>
+    <rect x="28" y="70" width="162" height="26" rx="6" fill="#000000" stroke="#7a7a7a"/>
+    <rect x="28" y="102" width="162" height="26" rx="6" fill="#000000" stroke="#7a7a7a"/>
+    <rect x="28" y="134" width="162" height="26" rx="6" fill="#000000" stroke="#7a7a7a"/>
+    <circle cx="42" cy="83" r="3.5" fill="#ffffff">
+      <animate attributeName="opacity" values="0.4;1;0.4" dur="1.8s" repeatCount="indefinite"/>
+    </circle>
+    <circle cx="42" cy="115" r="3.5" fill="#ffffff">
+      <animate attributeName="opacity" values="0.4;1;0.4" dur="1.8s" begin="0.35s" repeatCount="indefinite"/>
+    </circle>
+    <circle cx="42" cy="147" r="3.5" fill="#ffffff">
+      <animate attributeName="opacity" values="0.4;1;0.4" dur="1.8s" begin="0.7s" repeatCount="indefinite"/>
+    </circle>
+    <text x="118" y="87" text-anchor="middle" fill="#e8e8e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">worker A</text>
+    <text x="118" y="119" text-anchor="middle" fill="#e8e8e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">worker B</text>
+    <text x="118" y="151" text-anchor="middle" fill="#e8e8e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">worker C</text>
+    <text x="109" y="186" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Scale with more streams,</text>
+    <text x="109" y="204" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">not pipelined replies.</text>
+  </g>
+
+  <!-- 4 -->
+  <g transform="translate(830,74)">
+    <rect width="218" height="214" rx="14" fill="#141414" stroke="#5a5a5a" stroke-width="1.5"/>
+    <circle cx="22" cy="26" r="11" fill="#ffffff"/>
+    <text x="22" y="30" text-anchor="middle" fill="#000000" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">4</text>
+    <text x="42" y="24" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="700">Kafka</text>
+    <text x="42" y="42" fill="#b0b0b0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">topics · partitions</text>
+    <line x1="18" y1="56" x2="200" y2="56" stroke="#3a3a3a" stroke-width="1"/>
+    <text x="36" y="90" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">A</text>
+    <text x="36" y="118" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">B</text>
+    <text x="36" y="146" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">C</text>
+    <rect x="54" y="78" width="136" height="14" rx="3" fill="#2a2a2a"/>
+    <rect x="54" y="106" width="136" height="14" rx="3" fill="#2a2a2a"/>
+    <rect x="54" y="134" width="136" height="14" rx="3" fill="#2a2a2a"/>
+    <rect x="54" y="78" width="60" height="14" rx="3" fill="#ffffff">
+      <animate attributeName="width" values="46;116;60" dur="2.6s" repeatCount="indefinite"/>
+    </rect>
+    <rect x="54" y="106" width="88" height="14" rx="3" fill="#d0d0d0">
+      <animate attributeName="width" values="66;122;88" dur="2.8s" begin="0.25s" repeatCount="indefinite"/>
+    </rect>
+    <rect x="54" y="134" width="50" height="14" rx="3" fill="#a0a0a0">
+      <animate attributeName="width" values="38;104;50" dur="2.4s" begin="0.5s" repeatCount="indefinite"/>
+    </rect>
+    <text x="109" y="176" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Consumers read ordered</text>
+    <text x="109" y="196" text-anchor="middle" fill="#d0d0d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">records per topic.</text>
+  </g>
+
+  <path d="M250 181 H290" stroke="#9a9a9a" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M516 181 H556" stroke="#9a9a9a" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M782 181 H822" stroke="#9a9a9a" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text x="270" y="206" text-anchor="middle" fill="#c0c0c0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">stream</text>
+  <text x="536" y="206" text-anchor="middle" fill="#c0c0c0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">assign</text>
+  <text x="802" y="206" text-anchor="middle" fill="#c0c0c0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">publish</text>
+
+  <circle r="4.5" fill="#ffffff">
+    <animateMotion dur="2s" repeatCount="indefinite" path="M250 181 H290"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="4.5" fill="#ffffff">
+    <animateMotion dur="2s" begin="0.35s" repeatCount="indefinite" path="M516 181 H556"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2s" begin="0.35s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="4.5" fill="#ffffff">
+    <animateMotion dur="2s" begin="0.7s" repeatCount="indefinite" path="M782 181 H822"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2s" begin="0.7s" repeatCount="indefinite"/>
+  </circle>
+
+  <rect x="32" y="316" width="1016" height="92" rx="12" fill="#0a0a0a" stroke="#5a5a5a"/>
+  <text x="540" y="344" text-anchor="middle" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700">Inside every worker (stop-and-wait)</text>
+  <text x="540" y="368" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">consume one CDC reply → serialize → confirm Kafka → checkpoint → ack FDB</text>
+  <text x="540" y="390" text-anchor="middle" fill="#b0b0b0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">The next reply starts only after the checkpoint is durable.</text>
+</svg>
