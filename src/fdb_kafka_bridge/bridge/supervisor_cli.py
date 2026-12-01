@@ -117,7 +117,10 @@ def main(argv: list[str] | None = None) -> int:
         shutdown_timeout_seconds=cfg.shutdown_timeout_seconds,
     )
     try:
-        run_supervisor(supervisor, shutdown_timeout_seconds=cfg.shutdown_timeout_seconds)
+        run_supervisor(
+            supervisor,
+            shutdown_timeout_seconds=cfg.shutdown_timeout_seconds,
+        )
     except Exception:
         logger.exception("Supervisor failed")
         return 1
