@@ -1,6 +1,6 @@
 # Active/passive pool failover
 
-Contract for the lease library (`fdb_kafka_bridge.cdc.lease`), the pod supervisor, and
+Contract for the lease library (`fdb_kafka_bridge.cdc.lease`), the pod runtime (`Pod`), and
 `Bridge` take/give-up. [Vocabulary](#vocabulary) defines the terms.
 Related: [FDB checkpoints](FDB-CHECKPOINT-SPEC.md), [bridge state machine](BRIDGE-PIPELINE-SPEC.md),
 [producer](KAFKA-PRODUCER-SPEC.md), [CDC listener](CDC-CONSUMER-SPEC.md).
@@ -59,6 +59,7 @@ It replaces these parts of the checkpoint spec:
 | Instance ID | Random identity of one pod process, keying its pod heartbeat. Pod names are display-only and may be reused. | pod ID |
 | Claim delay | Wait a pod adds before claiming, longer the more streams it already leads, so lightly loaded pods win. | |
 | Shed | A release made only to rebalance: a pod leading more than its share gives up one stream. | evict, rebalance (for one stream) |
+| Pod | One bridge process and its in-process main-thread loop (`Pod`): registers the pod heartbeat, runs the renew and watcher threads, and starts one tenure per led stream. FDB is the only arbiter; pods never talk to each other. | supervisor (for the in-pod loop), coordinator |
 
 ## Lease state
 
@@ -96,10 +97,9 @@ A successful claim returns `Claimed(lease, started)`, holding an immutable
 `Lease(stream_name, epoch, owner_id)`. `CheckpointStore.save()`, `load()` and
 `verify_owner()` take the lease explicitly. The fence compares a v2 record's
 `(epoch, owner_id)` and nothing else; a v1 record under a lease fences. The save
-transaction neither reads nor bumps the heartbeat. The target, once the runtime slice
-switches callers, has no per-process `claim()` or `_owners` cache and an always-fenced
-`load()`. Until then the store keeps its no-lease path (`claim()`, `_owners`, `load()`
-fenced only after a process claim) unchanged beside the lease fence.
+transaction neither reads nor bumps the heartbeat. The store has no per-process `claim()`,
+no `_owners` cache and no unfenced `load()`: every read and write of a stream's cursor
+requires a `Lease`.
 
 ## Lease transactions
 
@@ -197,14 +197,17 @@ claim-delay formula.
 ## Taking and giving up a stream
 
 **Pod start.** Before it watches anything, the pod opens FDB, runs the overlap guard over
-all configured streams, fetches and caches the sink `cluster_id` and registers streams
-(described in [Pool runtime](#pool-runtime)). If FDB open or the overlap guard fails, the
-pod exits 3. The other steps never exit:
+all configured streams, fetches and caches the sink `cluster_id`, registers streams
+(described in [Pool runtime](#pool-runtime)) and registers its pod heartbeat
+(`register_pod`). If FDB open or the overlap guard fails, the pod exits 3. The overlap
+guard skips a stream whose registration is multi-range or unreadable; that stream blocks
+after its claim. The other steps never exit:
 
 | Step | On failure |
 |---|---|
 | Sink `cluster_id` fetch | Retry with the pipeline backoff. The pod does not watch until it succeeds, since it cannot lead without it |
 | Registration | See [Registration](#pool-runtime) |
+| Pod registration | Retry with the pipeline backoff |
 | Spare producer warm-up | Does not delay watching. The pod watches without a spare (a slower takeover) and keeps building one in the background |
 
 The renew and watcher threads, and with them the pod heartbeat, start only once these
@@ -218,12 +221,23 @@ multi-range, sink and retention. Nothing is checked before the claim. The first 
 retries 2000 for a budget at least as long as the server's
 `CDC_PROXY_CONSUME_POLL_TIMEOUT`. The dead leader's parked consume normally clears in
 milliseconds, and cancelling it client-side never ends the proxy hold early. A 2000 after
-the budget means a foreign consumer, and the stream blocks.
+the budget, or any 2000 later in the tenure, makes the leader re-read the owner record. If
+it names another tenure, a takeover was missed and the leader drops (`fenced`). If it is
+still ours, a foreign consumer holds the proxy lease and the stream blocks
+(`foreign_consumer`).
 
 **Blocked stream.** The leader keeps the lease and keeps renewing, with no listener or
 producer. It re-runs the stream checks every 10 s and resumes when they pass. Holding the
 lease means one pod alerts and the lease does not churn between pods. If that leader
 dies, the next claimer blocks in turn.
+
+**Unreadable owner record.** Renew reports an owner record that no longer decodes as
+`unreadable`, not lost. The leader stops consuming with the drop mechanics but ends the
+tenure as blocked (`stream_blocked reason=unreadable_owner`): no release, no cooldown and
+no `stream_failing` count. The record can be neither renewed nor released, so no lease is
+held; every pod's watcher keeps the stream unclaimed and logs `stream_blocked` while the
+record stays unreadable. A `release()` that raises `CheckpointFormatError` also blocks and
+never fails shutdown.
 
 **Release or drop.** The leader releases while the tenure is provably its own: on
 SIGTERM, a shed, or a runtime failure. It drops when it cannot prove that: on
@@ -232,22 +246,25 @@ loss, or when the self-drop deadline passes. A drop is irrevocable. A late renew
 does not revive the tenure, and leading again needs a fresh claim.
 
 **Self-drop gate.** The renew thread checks `now − last_ok_start > self-drop` on each tick
-and before each attempt. The run loop checks the same deadline before every produce,
-flush, save and ack. A renew thread blocked in `wait()` therefore cannot push the drop
-past stale.
+and before each attempt, so a renew thread blocked in `wait()` cannot push the drop past
+stale. The run loop checks the same deadline before every consume, produce, flush, save
+and ack; the listener runs it before each first-consume 2000 retry too. The consume gate
+stops a resumed zombie from taking the new leader's proxy hold.
 
 **Drop mechanics.** The drop must finish within the stop budget. Each tenure has a `lost`
 event, which the renew thread or a fence error sets. The thread that sets it calls
 `listener.cancel_pending()` and `producer.purge()` (public on `MutationProducer`) without
 taking `_step_lock`. The run loop
-checks `lost` before produce, flush, save and ack, then tears down. It does not commit the
+checks `lost` before consume, produce, flush, save and ack, then tears down. It does not commit the
 Kafka transaction, since the next leader's `init_transactions()` aborts it. It closes the
 producer with `close(timeout=0)`, skips the ack and skips the release. An in-flight save
 is left to its fence. A save or ack that lands after a self-drop is harmless.
 
 **Release order.** Stop polling and cancel the parked consume → finish the polled reply
-through ack (`_finish_outstanding_commit`) → close the producer → close the
-listener → release. A budget overrun, or `lost` firing part way, switches to drop. Every
+through save (`Bridge._finish_outstanding`, which also completes a delivered but unsaved
+reply) → close the producer → close the listener → release. The ack is attempted but
+fails once the consume is cancelled; the save is the durable point, and the next leader
+resumes past it, so a SIGTERM handover replays nothing. A budget overrun, or `lost` firing part way, switches to drop. Every
 release, whether for SIGTERM, a shed or a runtime failure, runs under the
 `--shutdown-timeout-s` budget. The lease keeps renewing throughout, so a long budget is
 safe. SIGTERM releases all leases in parallel under one budget, then exits 0.
@@ -255,9 +272,23 @@ safe. SIGTERM releases all leases in parallel under one budget, then exits 0.
 **In-tenure failures.** Transient errors retry in place with the pipeline backoff. A rebuild
 stays inside the tenure and never claims. It builds a new listener from the checkpoint and
 a new producer, runs `init_transactions()`, and re-runs the checks. A failing rebuild step
-backs off and retries. A check that fails mid-tenure blocks the stream. If no step
-succeeds for 10 s while errors repeat, that is a runtime failure and the leader releases.
-An empty idle reply counts as a successful step.
+backs off and retries. A check that fails mid-tenure blocks the stream. If errors repeat
+for 10 s without progress, that is a runtime failure and the leader releases
+(`stream_released reason=progress_deadline`).
+Progress is a successful step (an idle reply included), the end of a block, or a consume
+that returns, with data or idle, while no step has failed since the last successful one.
+A returned consume proves the listener is live, so the idle backoff and a proxy-held
+consume never count toward the window; a reply replayed after a failure is not progress,
+so a step that keeps failing still releases. Nothing that failed and no gate check marks
+progress. The deadline is checked between steps, so it bounds only calls that have their
+own timeouts (flush, commit, ack, checkpoint transactions); a hung native call delays it
+by that call's timeout. `pipeline.flush_timeout_seconds` (default 5 s) bounds each flush
+and each transactional commit attempt, and config load rejects a value at or above the
+progress deadline (exit 2). A commit retry that could not finish before the deadline is
+not started, so a step of repeated commit timeouts ends no later than one attempt past
+the deadline. After a failed flush the producer closes with `close(timeout=0)`: the batch
+replays from the checkpoint, and with `message.timeout.ms=0` any longer close would wait
+its full timeout on a dead broker.
 
 **Re-claim cooldown.** After its own runtime failure or drop on a stream, a pod waits 5 s
 before claiming that stream again. The wait doubles up to 60 s and resets after a tenure
@@ -282,15 +313,18 @@ How a tenure handles the conditions that are fatal to a single-process bridge:
 | `StartupError` (missing stream, `stream_id`, range, multi-range) | Block |
 | `CheckpointSinkMismatchError`, `CheckpointStreamMismatchError`, `CheckpointFormatError`, `CheckpointRegressionError` | Block |
 | `CDCInvalidCursorError`, 1007 | Block |
-| Record larger than `message.max.bytes` | Block |
-| 2000 past the first-consume budget | Block (`foreign_consumer`) |
+| Record larger than `message.max.bytes`, or than the listener's record cap | Block (`record_too_large`) |
+| Other permanent `ValueError` (e.g. an invalid `max_record_bytes`) | Block (`invalid_config`) |
+| 2000 past the first-consume budget, or mid-tenure, owner record still ours | Block (`foreign_consumer`) |
+| 2000, owner record names another tenure | Drop (`fenced`) |
 | `ProducerFenced`, owner record still ours | Block (`prefix_collision`) |
-| Unreadable owner record | Block on every pod, never claimed |
+| Unreadable owner record; `release()` raises `CheckpointFormatError` | Block on every pod, never claimed |
 | `CheckpointFencedError`; `ProducerFenced`, owner record names another tenure | Drop |
 | Renew reports loss; self-drop deadline passed | Drop |
 | Fatal Kafka error (not fenced); `init_transactions()` failure; ack retries exhausted | Runtime failure → release |
 | Progress deadline (10 s) passed | Runtime failure → release |
-| `CheckpointWriteError`, 1211, retriable Kafka error | Retry within the tenure |
+| `CDCTerminalError` with a code not listed here | Runtime failure → release; if the stream is gone, the next claim blocks it as missing |
+| `CheckpointWriteError`, other `CheckpointError`, 1211, retriable Kafka error | Retry within the tenure, until the progress deadline |
 | `CheckpointOverlapError` | Pod exits 3 |
 
 FDB open failure belongs to the pod, not a tenure. See
@@ -345,14 +379,14 @@ per-stream run loop (`Bridge`/`BridgePipeline`) without restructuring it. That l
 the order poll → produce → flush → save → ack. In transactional mode, flush includes the
 commit.
 
-**Supervisor.** A pod-level `Supervisor` on the main thread owns the renew thread, the
+**Pod.** A per-process `Pod` loop on the main thread owns the renew thread, the
 watcher thread and one tenure thread per led stream. Each tenure thread runs a per-stream
 `Bridge` through the whole take order in
 [Taking and giving up a stream](#taking-and-giving-up-a-stream). The claim, with its 1 s
 total timeout, runs on the tenure thread so it never holds up the 100 ms watch tick. Only
-the supervisor decides whether to spawn a tenure thread. It applies the re-claim cooldown,
+the `Pod` loop decides whether to spawn a tenure thread. It applies the re-claim cooldown,
 the shed hold-off, the caps, the claim delay and the backstop described below. There is no
-asyncio. If staging shows GIL starvation, renew moves to a separate process. See
+external coordinator and no asyncio. If staging shows GIL starvation, renew moves to a separate process. See
 [Unverified and provisional](#unverified-and-provisional).
 
 **Producers.** Each tenure gets one `MutationProducer` in both producer modes. The tenure
@@ -375,7 +409,12 @@ a deployment must carry the same list. Nothing detects drift.
 
 `cdc.checkpoint_path` is required, because leases live in the checkpoint store.
 `cdc.cursor_file` is a config error that names the migration, and running without a
-checkpoint is no longer possible.
+checkpoint is no longer possible. File cursors are not imported: a deployment moving off
+`cursor_file` has no FDB checkpoint, so its first start resumes from the stream's
+`min_version` and replays retained history as duplicates.
+
+`pod.name` (`--pod-name`, `STREAMLINE_POD_NAME`) defaults to the host name. It is
+display-only and is written to the owner record and the pod `name` key.
 
 **Registration.** A pod registers missing streams only at pod start, never on the takeover
 path. A freshly registered stream's first consume waits for the next commit, about 3 s in
@@ -408,7 +447,7 @@ and StatefulSets reuse them. It writes two keys in the checkpoint store's subspa
 | Key | Value |
 |---|---|
 | `subspace.pack(("pod", instance_id, "hb"))` | 8-byte little-endian counter, bumped with `tr.add` |
-| `subspace.pack(("pod", instance_id, "name"))` | UTF-8 `pod_name`, display-only |
+| `subspace.pack(("pod", instance_id, "name"))` | UTF-8 `pod.name`, display-only |
 
 The leading element is the text string `"pod"`, and stream keys lead with the raw stream
 name as bytes. The tuple layer gives them different type codes (`0x02` and `0x01`). No
@@ -460,9 +499,10 @@ cap, and their leader keeps them until an operator fixes them.
 ### Thread failure
 
 An exception that escapes a tenure thread is a runtime failure for that stream. The
-leader releases, then the cooldown starts. An exception that escapes the renew, watcher
-or supervisor thread ends the pod. It logs `pod_thread_died` naming the thread and exits 1
-without attempting any release. Its leases go stale and the survivors claim them.
+leader releases, then the cooldown starts. An exception that escapes the renew thread, the
+watcher thread or the `Pod` loop ends the pod. It logs `pod_thread_died` naming the thread
+(`renew`, `watcher` or `pod`) and exits 1 without attempting any release. Every tenure is
+told to stop consuming first. Its leases go stale and the survivors claim them.
 
 ## Deployment, exit codes and alerts
 
@@ -474,11 +514,12 @@ statuses and shutdown deadline. This section lists only what changes.
 **Exit codes.** The values 0/1/2/3 are unchanged. Exit 3 covers only the pod-level checks,
 FDB open and the overlap guard over all configured streams, which run once at pod start
 before watching. Stream-level refusals that exit 3 on a single-stream process block the
-stream instead; see [Error mapping](#error-mapping). A dying renew, watcher or supervisor thread
-exits 1 with no release.
+stream instead; see [Error mapping](#error-mapping). A dying renew thread, watcher thread or
+`Pod` loop exits 1 with no release.
 
 **Shutdown.** On SIGTERM the pod releases every led stream in parallel under the existing
-`--shutdown-timeout-s` budget (default 20 s). It then clears its pod keys and exits 0. If
+shutdown budget (`pipeline.shutdown_timeout_seconds`, default 15 s; the CLI's
+`--shutdown-timeout-s` defaults to 20 s). It then clears its pod keys and exits 0. If
 the budget runs out, the pod drops the remaining leases, which go stale, and still exits 0.
 Set `terminationGracePeriodSeconds` to at least the shutdown timeout plus 5 s. The
 Kubernetes default of 30 s fits.
@@ -499,11 +540,12 @@ rollout, so no v1 bridge is still consuming when pool pods start. Later rollouts
 settings above.
 
 There are no probes because process exit is the liveness signal. A dead pod-level thread
-exits the pod, and a hung tenure hits the 10 s progress deadline and releases. Full
+exits the pod, and a tenure whose calls keep failing hits the 10 s progress deadline
+and releases (see In-tenure failures for its bound). Full
 manifests belong to the "Reference Deployment Configs (k8s, Compose, systemd)" card.
 
 **Alerts.** Structured log events with stable names and fields are the contract. Alerting
-reads logs. There is no metrics exporter.
+reads logs. There is no metrics exporter. [Log events](#log-events) lists every event.
 
 | Severity | Signal |
 |---|---|
@@ -517,6 +559,46 @@ reads logs. There is no metrics exporter.
 
 The drop-rate warning covers failovers that FDB stalls cause by design; see
 [Takeover target](#takeover-target). Alerting on the stall itself is FDB monitoring's job.
+
+### Log events
+
+`log_event(name, **fields)` (`bridge/events.py`) writes one line to the
+`fdb_kafka_bridge.events` logger: the event name, then `key=value` fields in call order.
+Values never hold an unquoted space, `=` or `"`: such strings are JSON-quoted, bytes print
+as UTF-8 when printable and safe or else as `0x` hex, `None` prints `none`, floats print
+to 3 dp. The same values are attached as `record.event` and `record.fields`. Unknown event
+names raise, so a typo fails tests instead of silently breaking an alert. Durations are
+integer `*_ms` fields; `mono` is `time.monotonic()`, comparable across processes on one
+Linux host.
+
+| Event | Level | Fields | When |
+|---|---|---|---|
+| `pod_start` | INFO | `pod`, `instance`, `streams` | Pod start passed; renew and watcher threads starting |
+| `pod_exit` | INFO / ERROR | `code`, `reason` (`shutdown`, `fdb_open`, `overlap`, `thread_died`) | Just before the process exits |
+| `pod_thread_died` | ERROR | `thread` (`renew`, `watcher`, `pod`), `error` | Exception escaped a pod-level thread |
+| `stream_register_failed` | ERROR | `stream`, `error` | Non-retryable registration failure at pod start |
+| `claim_start` | INFO | `stream`, `mono` | Takeover phase 1 |
+| `claim_commit` | INFO | `stream`, `epoch`, `owner`, `mono` | Takeover phase 2 |
+| `checks_done` | INFO | `stream`, `epoch`, `resume_version`, `mono` | Takeover phase 3, once per tenure |
+| `first_consume` | INFO | `stream`, `epoch`, `resume_version`, `mono` | Takeover phase 4, once per tenure |
+| `stream_blocked` | ERROR | `stream`, `reason`, `epoch` (`none` if not leader), `error` | On entry, on reason change and on each failing 10 s recheck |
+| `stream_unblocked` | INFO | `stream`, `epoch`, `blocked_ms` | Recheck passed; resuming |
+| `stream_dropped` | WARNING | `stream`, `reason`, `epoch` | Drop |
+| `stream_released` | INFO / WARNING | `stream`, `reason` (`shutdown`, `runtime_failure`, `progress_deadline`), `epoch`, `tenure_ms`, `error` | Release committed; WARNING (failed) for `runtime_failure` and `progress_deadline` |
+| `stream_failing` | ERROR | `stream`, `failures`, `window_ms` | ≥ 3 failed tenures of this stream on this pod in 5 min |
+| `stream_unowned` | WARNING | `stream`, `state` (`released`, `stale`, `absent`), `unowned_ms` | Unclaimed lease, after 10 s and every 10 s |
+| `renew_stats` | INFO / WARNING | `ticks`, `failed`, `max_lateness_ms`, `interval_ms` | Every 60 s; WARNING when max lateness > 600 ms |
+| `renew_late` | WARNING | `gap_ms` | Gap between successful renew starts > 600 ms |
+
+`stream_blocked` reasons: `missing_stream`, `stream_id_mismatch`, `range_mismatch`,
+`multi_range`, `sink_mismatch`, `stream_mismatch`, `checkpoint_format`, `regression`,
+`invalid_cursor` (also 1007), `record_too_large`, `invalid_config`, `foreign_consumer`,
+`unreadable_owner`, `checkpoint_overlap` (defensive; pod start normally exits 3 first).
+Slice 4 adds `prefix_collision`.
+
+`stream_dropped` reasons: `fenced`, `lease_lost`, `self_drop`, `release_failed`,
+`budget_overrun` (a release that overran the shutdown budget). Slice 4 adds
+`producer_fenced`.
 
 ## Takeover target
 
@@ -585,22 +667,26 @@ and do not run short real-time timings.
 |---|---|
 | SIGKILL leader | Standby takes over; no missing version groups in Kafka; ≤ 1 duplicated reply per takeover |
 | SIGTERM leader | Release; standby claims before stale (< 1000 ms); 0 duplicates |
-| SIGSTOP zombie, SIGCONT after takeover | Its save raises `CheckpointFencedError`; it never acks; it drops |
-| Blocked stream | Leader keeps the lease; nobody else claims |
+| SIGSTOP zombie, SIGCONT after takeover | It drops; it never acks, releases or claims; the checkpoint never moves back |
+| Blocked stream | Leader keeps the lease; nobody else claims; it resumes once the stream is registered |
 | Transactional zombie | `ProducerFenced` → drop |
 
 CI asserts only that takeover completes within 5 s. Latency belongs to the benchmark.
+The save fence itself is pinned by unit tests and the live conformance race; signals
+cannot force the zombie past the self-drop gate to a save. The cases live in
+`tests/failover/`, use the harness in `scripts/takeover_bench/harness.py` and parse
+[log events](#log-events) from each pod's output.
 
 **Takeover benchmark.** Manual, with results committed like the 0.1.0 benchmarks. It runs
 120 SIGKILLs on one stream against the targets in [Takeover target](#takeover-target),
 plus the M = 6 / 3-pod mass takeover, and reports the phase breakdown. The driver,
 statistics, tally and writer scripts live in `scripts/takeover_bench/` and drive real CLI
-processes. Phase timestamps come from the
+processes; the pod driver, writer and Kafka reader (`harness.py`) land with the CI cases. Phase timestamps come from the
 info-level takeover events.
 
 **Coverage.** `--cov-branch --cov-fail-under=100` on `cdc/lease.py`. Each pragma carries
 a one-line reason. If 100 % would need non-deterministic tests, drop to 90 % and ask
-rather than accept a flaky test. Runtime and supervisor coverage is reported, not gated.
+rather than accept a flaky test. `Pod` runtime coverage is reported, not gated.
 Lease unit and conformance tests join the existing `test-bridge` job.
 
 **Staging soak.** 24 h with real payloads at expected peak. The runtime logs renew

@@ -12,6 +12,7 @@ from fdb_kafka_bridge.cdc.errors import (
     CDCInvalidCursorError,
     CDCInvalidRangeError,
     CDCNotSupportedError,
+    CDCRangeConflictError,
     CDCRetryableError,
     CDCTerminalError,
 )
@@ -234,7 +235,10 @@ class FDBClient:
 
         Raises:
             CDCInvalidRangeError: If the range is empty, reversed, or not bytes.
+            CDCRangeConflictError: If ``name`` is already registered over a
+                different range.
             CDCNotSupportedError: If the loaded binding lacks native CDC support.
+            BaseException: Any other native FDB error, unchanged.
         """
         if not isinstance(begin_key, bytes) or not isinstance(end_key, bytes):
             raise CDCInvalidRangeError("CDC range boundaries must be bytes")
@@ -246,6 +250,12 @@ class FDBClient:
             )
         except RuntimeError as exc:
             _translate_cdc_runtime_error(exc)
+        except Exception as exc:
+            if _native_error_code(exc) == FDB_CLIENT_INVALID_OPERATION:
+                raise CDCRangeConflictError(
+                    f"CDC stream {name!r} is registered over a different range"
+                ) from exc
+            raise
 
     def create_cdc_consumer(self, name: bytes | str) -> Any:
         """Create a new CDC consumer for a registered stream.

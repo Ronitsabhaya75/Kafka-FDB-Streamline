@@ -1,4 +1,4 @@
-"""Unit tests for the demo's bridge teardown (no FDB or Kafka needed)."""
+"""Unit tests for the demo's pod teardown (no FDB or Kafka needed)."""
 
 import importlib
 import sys
@@ -8,7 +8,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from fdb_kafka_bridge.bridge.pipeline import Bridge
+from fdb_kafka_bridge.bridge.pod import Pod
 
 
 @pytest.fixture
@@ -25,33 +25,35 @@ def _thread(alive: bool) -> threading.Thread:
     return thread
 
 
-def test_stop_failure_is_logged_not_raised(
+def test_stop_requests_shutdown_and_joins_the_pod_thread(
+    run_demo: ModuleType,
+) -> None:
+    pod = create_autospec(Pod, instance=True)
+    thread = _thread(alive=False)
+
+    run_demo._stop_pod(pod, thread, budget=3.0)
+
+    pod.request_stop.assert_called_once_with()
+    thread.join.assert_called_once_with(3.0)
+
+
+def test_pod_thread_still_running_after_the_budget_is_reported(
     run_demo: ModuleType, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    bridge = create_autospec(Bridge, instance=True)
-    bridge.stop.side_effect = RuntimeError("close failed")
+    pod = create_autospec(Pod, instance=True)
 
-    run_demo._stop_bridge(bridge, _thread(alive=False))
+    run_demo._stop_pod(pod, _thread(alive=True), budget=1.0)
 
-    bridge.stop.assert_called_once_with()
-    assert "close failed" in capsys.readouterr().err
+    assert "pod thread still running" in capsys.readouterr().err
 
 
-def test_stuck_thread_skips_stop(run_demo: ModuleType) -> None:
-    bridge = create_autospec(Bridge, instance=True)
+def test_pod_without_a_thread_is_only_asked_to_stop(run_demo: ModuleType) -> None:
+    pod = create_autospec(Pod, instance=True)
 
-    run_demo._stop_bridge(bridge, _thread(alive=True))
+    run_demo._stop_pod(pod, None, budget=1.0)
 
-    bridge.stop.assert_not_called()
-
-
-def test_stops_bridge_without_thread(run_demo: ModuleType) -> None:
-    bridge = create_autospec(Bridge, instance=True)
-
-    run_demo._stop_bridge(bridge, None)
-
-    bridge.stop.assert_called_once_with()
+    pod.request_stop.assert_called_once_with()
 
 
-def test_no_bridge_is_a_no_op(run_demo: ModuleType) -> None:
-    run_demo._stop_bridge(None, None)
+def test_no_pod_is_a_no_op(run_demo: ModuleType) -> None:
+    run_demo._stop_pod(None, None, budget=1.0)

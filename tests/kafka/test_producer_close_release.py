@@ -67,3 +67,22 @@ def test_close_with_nothing_queued_releases_without_reports() -> None:
     ref = weakref.ref(producer)
     del producer
     assert _collected(ref)
+
+
+def test_purge_drops_queued_messages_without_closing() -> None:
+    producer = _make_producer()
+    reports: list[KafkaError | None] = []
+    _produce_one(producer, reports)
+
+    producer.purge()
+    producer._producer.poll(0)
+
+    assert [r.code() for r in reports if r is not None] == [KafkaError._PURGE_QUEUE]
+    assert not producer.closed
+    producer.close(timeout=CLOSE_TIMEOUT)
+
+
+def test_purge_after_close_is_a_no_op() -> None:
+    producer = _make_producer()
+    producer.close(timeout=CLOSE_TIMEOUT)
+    producer.purge()

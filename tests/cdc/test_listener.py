@@ -471,6 +471,44 @@ def test_first_consume_collision_is_retried_for_fresh_and_resumed() -> None:
     assert consumer.consume.call_count == 2
 
 
+class _GateTripped(BaseException):
+    """Stand-in for a caller's drop signal raised by ``before_consume``."""
+
+
+def test_before_consume_gate_stops_first_consume_retries() -> None:
+    calls = 0
+
+    def gate() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise _GateTripped
+
+    listener, _, consumer = _listener_with_batch(
+        MockConsumeResult([], 100), before_consume=gate
+    )
+    consumer.consume.return_value.wait.side_effect = [
+        _FakeFDBError(2000),
+        MockConsumeResult([], 100),
+    ]
+    with pytest.raises(_GateTripped):
+        listener.poll_records()
+    assert consumer.consume.call_count == 1
+
+
+def test_before_consume_gate_runs_before_every_consume() -> None:
+    gate = MagicMock()
+    listener, _, consumer = _listener_with_batch(
+        MockConsumeResult([], 100), before_consume=gate
+    )
+    consumer.consume.return_value.wait.side_effect = [
+        _FakeFDBError(2000),
+        MockConsumeResult([], 100),
+    ]
+    assert listener.poll_records()
+    assert gate.call_count == consumer.consume.call_count == 2
+
+
 def test_restart_collision_window_expires() -> None:
     listener = _listener_whose_consume_raises(_FakeFDBError(2000))
     listener.proxy_consume_poll_timeout_seconds = 0.01

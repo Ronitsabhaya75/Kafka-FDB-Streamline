@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+import socket
 from dataclasses import dataclass, field, fields
 from typing import Any
 
+from fdb_kafka_bridge.cdc.lease import PROGRESS_DEADLINE_S
 from fdb_kafka_bridge.record_size import (
     DEFAULT_MESSAGE_MAX_BYTES,
     KAFKA_MESSAGE_OVERHEAD_BYTES,
@@ -35,8 +37,7 @@ class CDCConfig:
     begin_key: bytes = b""
     end_key: bytes = b""
     max_record_bytes: int | None = None
-    cursor_file: str | None = None
-    checkpoint_path: tuple[str, ...] | None = None
+    checkpoint_path: tuple[str, ...] = ()
     checkpoint_timeout_seconds: float = 5.0
     checkpoint_retry_limit: int = 10
     ack_timeout_seconds: float = 5.0
@@ -49,27 +50,62 @@ class KafkaConfig:
 
     bootstrap_servers: str = "localhost:9092"
     topic: str = "fdb-cdc"
-    transactional_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
-    """Runtime timeouts and backoff intervals for the bridge loop."""
+    """Runtime timeouts and backoff intervals for the bridge loop.
 
-    flush_timeout_seconds: float = 10.0
+    ``flush_timeout_seconds`` bounds each flush and each transactional commit
+    attempt; ``from_dict`` keeps it below ``PROGRESS_DEADLINE_S`` so a single
+    timed-out flush or commit attempt cannot use up the progress window.
+    """
+
+    flush_timeout_seconds: float = 5.0
     backoff_base_seconds: float = 0.1
     backoff_max_seconds: float = 2.0
     shutdown_timeout_seconds: float = 15.0
 
 
 @dataclass(frozen=True, slots=True)
+class PodConfig:
+    """Identity of this pod in the pool.
+
+    ``name`` is display-only: it is written to owner records and the pod's
+    ``name`` key; the lease protocol identifies pods by random IDs.
+    """
+
+    name: str = field(default_factory=socket.gethostname)
+
+
+@dataclass(frozen=True, slots=True)
 class BridgeConfig:
-    """Top-level declarative configuration for the autonomous Bridge daemon."""
+    """Top-level declarative configuration for one pod."""
 
     fdb: FDBConfig = field(default_factory=FDBConfig)
     cdc: CDCConfig = field(default_factory=CDCConfig)
     kafka: KafkaConfig = field(default_factory=KafkaConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    pod: PodConfig = field(default_factory=PodConfig)
+
+
+_REMOVED_KEYS: dict[str, dict[str, str]] = {
+    "cdc": {
+        "cursor_file": (
+            "cdc.cursor_file was removed: progress lives only in FDB. Set "
+            "cdc.checkpoint_path; file cursors are not imported, so the first "
+            "start resumes from the stream's min_version "
+            "(docs/FAILOVER-SPEC.md#pool-runtime)"
+        ),
+    },
+    "kafka": {
+        "transactional_id": (
+            "kafka.transactional_id was removed: the pool derives one ID per "
+            "stream as {prefix}.{stream_name} from kafka.transactional_id_prefix "
+            "(docs/FAILOVER-SPEC.md#kafka-fencing)"
+        ),
+    },
+}
 
 
 def _require_dict(section: str, value: Any) -> dict[str, Any]:
@@ -79,6 +115,13 @@ def _require_dict(section: str, value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise TypeError(f"The '{section}' section must be a dictionary")
     return value
+
+
+def _reject_removed_keys(section: str, value: dict[str, Any]) -> None:
+    """Raise the migration message for a removed key, whatever its value."""
+    for key, message in _REMOVED_KEYS.get(section, {}).items():
+        if key in value:
+            raise ValueError(message)
 
 
 def _reject_unknown_keys(section: str, value: dict[str, Any], cls: type) -> None:
@@ -163,8 +206,10 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
     Raises:
         TypeError: If data or a sub-configuration section is not a dictionary,
             or if any string or numeric setting has an invalid type.
-        ValueError: If any section has an unknown key, stream_name, topic or
-            transactional_id is empty or whitespace-only, a key range is
+        ValueError: If any section has an unknown or removed key
+            (``cdc.cursor_file``, ``kafka.transactional_id``),
+            ``cdc.checkpoint_path`` is missing or malformed, stream_name, topic
+            or pod.name is empty or whitespace-only, a key range is
             one-sided or has begin_key >= end_key, a hex string is invalid,
             numeric intervals are not positive, an explicit max_record_bytes
             plus the UTF-8 stream_name key and Kafka per-message overhead
@@ -181,10 +226,14 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
     cdc_dict = _require_dict("cdc", data.get("cdc"))
     kafka_dict = _require_dict("kafka", data.get("kafka"))
     pipeline_dict = _require_dict("pipeline", data.get("pipeline"))
+    pod_dict = _require_dict("pod", data.get("pod"))
+    _reject_removed_keys("cdc", cdc_dict)
+    _reject_removed_keys("kafka", kafka_dict)
     _reject_unknown_keys("fdb", fdb_dict, FDBConfig)
     _reject_unknown_keys("cdc", cdc_dict, CDCConfig)
     _reject_unknown_keys("kafka", kafka_dict, KafkaConfig)
     _reject_unknown_keys("pipeline", pipeline_dict, PipelineConfig)
+    _reject_unknown_keys("pod", pod_dict, PodConfig)
 
     # FDB validation
     raw_api_version = fdb_dict.get("api_version", 800)
@@ -226,21 +275,13 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
             raise ValueError("cdc.max_record_bytes must be positive")
     _check_message_fits(max_record_bytes, stream_name)
 
-    cursor_file = cdc_dict.get("cursor_file")
-    if cursor_file is not None and not isinstance(cursor_file, str):
-        raise TypeError("cdc.cursor_file must be a string or None")
-
     checkpoint_path = cdc_dict.get("checkpoint_path")
-    if checkpoint_path is not None:
-        if (
-            not isinstance(checkpoint_path, (list, tuple))
-            or not checkpoint_path
-            or any(not isinstance(p, str) or not p for p in checkpoint_path)
-        ):
-            raise ValueError("cdc.checkpoint_path must be non-empty path components")
-        checkpoint_path = tuple(checkpoint_path)
-        if cursor_file is not None:
-            raise ValueError("Choose cursor_file or checkpoint_path, not both")
+    if checkpoint_path is not None and (
+        not isinstance(checkpoint_path, (list, tuple))
+        or not checkpoint_path
+        or any(not isinstance(p, str) or not p for p in checkpoint_path)
+    ):
+        raise ValueError("cdc.checkpoint_path must be non-empty path components")
     checkpoint_timeout = cdc_dict.get("checkpoint_timeout_seconds", 5.0)
     if (
         isinstance(checkpoint_timeout, bool)
@@ -274,15 +315,8 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("kafka.topic must be a non-empty string")
 
-    transactional_id = kafka_dict.get("transactional_id")
-    if transactional_id is not None:
-        if not isinstance(transactional_id, str):
-            raise TypeError("kafka.transactional_id must be a string or None")
-        if not transactional_id.strip():
-            raise ValueError("kafka.transactional_id must be a non-empty string")
-
     # Pipeline validation
-    flush_timeout = pipeline_dict.get("flush_timeout_seconds", 10.0)
+    flush_timeout = pipeline_dict.get("flush_timeout_seconds", 5.0)
     if (
         not isinstance(flush_timeout, (int, float))
         or isinstance(flush_timeout, bool)
@@ -290,6 +324,11 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
         or flush_timeout <= 0
     ):
         raise ValueError("pipeline.flush_timeout_seconds must be a positive number")
+    if flush_timeout >= PROGRESS_DEADLINE_S:
+        raise ValueError(
+            f"pipeline.flush_timeout_seconds ({float(flush_timeout)}) must be below "
+            f"the progress deadline PROGRESS_DEADLINE_S ({PROGRESS_DEADLINE_S})"
+        )
 
     backoff_base = pipeline_dict.get("backoff_base_seconds", 0.1)
     if (
@@ -318,6 +357,21 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
     ):
         raise ValueError("pipeline.shutdown_timeout_seconds must be a positive number")
 
+    pod_name = pod_dict.get("name")
+    if pod_name is None:
+        pod_name = socket.gethostname()
+    if not isinstance(pod_name, str):
+        raise TypeError("pod.name must be a string")
+    if not pod_name.strip():
+        raise ValueError("pod.name must be a non-empty string")
+
+    # Last, so a malformed value elsewhere reports its own error first.
+    if checkpoint_path is None:
+        raise ValueError(
+            "cdc.checkpoint_path is required: leases and cursors live in the FDB "
+            "checkpoint store"
+        )
+
     return BridgeConfig(
         fdb=FDBConfig(
             api_version=raw_api_version,
@@ -328,8 +382,7 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
             begin_key=begin_key,
             end_key=end_key,
             max_record_bytes=max_record_bytes,
-            cursor_file=cursor_file,
-            checkpoint_path=checkpoint_path,
+            checkpoint_path=tuple(checkpoint_path),
             checkpoint_timeout_seconds=float(checkpoint_timeout),
             checkpoint_retry_limit=checkpoint_retries,
             **cdc_timeouts,
@@ -337,7 +390,6 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
         kafka=KafkaConfig(
             bootstrap_servers=bootstrap_servers,
             topic=topic,
-            transactional_id=transactional_id,
         ),
         pipeline=PipelineConfig(
             flush_timeout_seconds=float(flush_timeout),
@@ -345,4 +397,5 @@ def from_dict(data: dict[str, Any]) -> BridgeConfig:
             backoff_max_seconds=float(backoff_max),
             shutdown_timeout_seconds=float(shutdown_timeout),
         ),
+        pod=PodConfig(name=pod_name),
     )

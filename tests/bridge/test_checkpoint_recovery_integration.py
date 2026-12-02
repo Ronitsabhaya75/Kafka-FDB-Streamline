@@ -8,9 +8,10 @@ from typing import Any
 import pytest
 
 from fdb_kafka_bridge.bridge.pipeline import BridgePipeline
-from fdb_kafka_bridge.bridge.startup import StartupError, resolve_startup
+from fdb_kafka_bridge.bridge.startup import StartupError, check_stream
 from fdb_kafka_bridge.cdc.checkpoint import CheckpointStore, SinkIdentity
 from fdb_kafka_bridge.cdc.client import FDBClient
+from fdb_kafka_bridge.cdc.lease import Lease, Leases
 from fdb_kafka_bridge.cdc.listener import FDBMutationListener, strinc
 from fdbkafka.cdc.v1 import mutations_pb2
 
@@ -53,23 +54,30 @@ class Sink:
             raise RuntimeError("injected crash")
         return None
 
-    def close(self) -> None:
+    def close(self, timeout: float = 10.0) -> None:
         self.closed = True
 
 
 def pipeline_for(
-    listener: FDBMutationListener, sink: Sink, store: CheckpointStore, topic: str
+    listener: FDBMutationListener,
+    sink: Sink,
+    store: CheckpointStore,
+    topic: str,
+    lease: Lease,
 ) -> BridgePipeline:
     return BridgePipeline(
         listener,
         sink,
         topic,
-        lambda cursor: store.save(listener.raw_stream_name, cursor),
+        lambda cursor: store.save(listener.raw_stream_name, cursor, lease),
     )
 
 
+Resources = tuple[FDBClient, CheckpointStore, bytes, bytes, Lease]
+
+
 @pytest.fixture
-def resources() -> Iterator[tuple[FDBClient, CheckpointStore, bytes, bytes]]:
+def resources() -> Iterator[Resources]:
     client = FDBClient()
     client.open()
     name = f"bridge-{uuid.uuid4().hex}".encode()
@@ -81,9 +89,10 @@ def resources() -> Iterator[tuple[FDBClient, CheckpointStore, bytes, bytes]]:
     )
     client.register_cdc_stream(name, prefix, strinc(prefix))
     store.open(forbidden_ranges=[(prefix, strinc(prefix))])
-    store.claim(name)
+    claimed = Leases(store, pod_name="test").claim(name)
+    assert claimed is not None
     try:
-        yield client, store, name, prefix
+        yield client, store, name, prefix, claimed.lease
     finally:
         client.remove_cdc_stream(name)
         del client.db[prefix : strinc(prefix)]
@@ -104,19 +113,19 @@ def _until_target(pipeline: BridgePipeline, sink: Sink) -> None:
     "failure", ["poll", "produce", "flush", "save", "after_save", "ack"]
 )
 def test_restart_at_each_boundary(
-    resources: tuple[FDBClient, CheckpointStore, bytes, bytes],
+    resources: Resources,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    client, store, name, prefix = resources
+    client, store, name, prefix, lease = resources
     sink = Sink()
     listener = FDBMutationListener(client, name)
     listener.start()
     sink.target = prefix + b"initial"
     client.db[sink.target] = b"initial"
-    pipeline = pipeline_for(listener, sink, store, "test")
+    pipeline = pipeline_for(listener, sink, store, "test", lease)
     _until_target(pipeline, sink)
-    before = store.load(name)
+    before = store.load(name, lease)
     assert before is not None
     sink.target = prefix + b"target"
     sink.saw_target = False
@@ -140,10 +149,10 @@ def test_restart_at_each_boundary(
             raise RuntimeError("injected crash")
         return records
 
-    def save(stream_name: bytes, cursor: Any) -> None:
+    def save(stream_name: bytes, cursor: Any, tenure: Lease) -> None:
         if sink.saw_target and failure == "save":
             raise RuntimeError("injected crash")
-        original_save(stream_name, cursor)
+        original_save(stream_name, cursor, tenure)
         if sink.saw_target and failure == "after_save":
             raise RuntimeError("injected crash")
 
@@ -162,7 +171,7 @@ def test_restart_at_each_boundary(
     finally:
         listener.close()
     monkeypatch.setattr(store, "save", original_save)
-    after = store.load(name)
+    after = store.load(name, lease)
     assert after is not None
     if failure in ("after_save", "ack"):
         assert after.last_consumed_version > before.last_consumed_version
@@ -173,7 +182,7 @@ def test_restart_at_each_boundary(
     resumed = FDBMutationListener(client, name, cursor=after)
     try:
         resumed.start()
-        pipeline = pipeline_for(resumed, sink, store, "test")
+        pipeline = pipeline_for(resumed, sink, store, "test", lease)
         if failure not in ("after_save", "ack"):
             _until_target(pipeline, sink)
         sink.target = prefix + b"sentinel"
@@ -193,41 +202,42 @@ def test_restart_at_each_boundary(
 
 
 def test_stream_reregistration_is_rejected(
-    resources: tuple[FDBClient, CheckpointStore, bytes, bytes],
+    resources: Resources,
 ) -> None:
-    client, store, name, prefix = resources
+    client, store, name, prefix, lease = resources
     with FDBMutationListener(client, name) as listener:
         sink = Sink()
         sink.target = prefix + b"initial"
         client.db[sink.target] = b"v"
-        _until_target(pipeline_for(listener, sink, store, "test"), sink)
-    previous = store.load(name)
+        _until_target(pipeline_for(listener, sink, store, "test", lease), sink)
+    previous = store.load(name, lease)
     client.remove_cdc_stream(name)
     new_id = client.register_cdc_stream(name, prefix, strinc(prefix))
     assert previous is not None and previous.stream_id != new_id
-    with pytest.raises(StartupError, match="another stream"):
-        resolve_startup(client, store, name, (prefix, strinc(prefix)))
-    assert store.load(name) == previous
+    with pytest.raises(StartupError) as raised:
+        check_stream(client, store, lease, (prefix, strinc(prefix)))
+    assert raised.value.reason == "stream_id_mismatch"
+    assert store.load(name, lease) == previous
 
 
 def test_fresh_consumer_skips_acked_data_and_foreign_ack_invalidates_old_cursor(
-    resources: tuple[FDBClient, CheckpointStore, bytes, bytes],
+    resources: Resources,
 ) -> None:
     from fdb_kafka_bridge.cdc.errors import CDCInvalidCursorError
 
-    client, store, name, prefix = resources
+    client, store, name, prefix, lease = resources
     sink = Sink()
     sink.target = prefix + b"first"
     with FDBMutationListener(client, name) as listener:
         client.db[sink.target] = b"first"
-        _until_target(pipeline_for(listener, sink, store, "test"), sink)
-    saved = store.load(name)
+        _until_target(pipeline_for(listener, sink, store, "test", lease), sink)
+    saved = store.load(name, lease)
     assert saved is not None
     fresh_sink = Sink()
     fresh_sink.target = prefix + b"second"
     with FDBMutationListener(client, name) as fresh:
         client.db[fresh_sink.target] = b"second"
-        _until_target(pipeline_for(fresh, fresh_sink, store, "test"), fresh_sink)
+        _until_target(pipeline_for(fresh, fresh_sink, store, "test", lease), fresh_sink)
     assert all(
         m.single_key_mutation.key != prefix + b"first"
         for record in fresh_sink.records
@@ -245,13 +255,11 @@ def test_fresh_consumer_skips_acked_data_and_foreign_ack_invalidates_old_cursor(
 
 
 @pytest.mark.parametrize("delta", [0, 1, 2])
-def test_live_retention_boundary(
-    resources: tuple[FDBClient, CheckpointStore, bytes, bytes], delta: int
-) -> None:
+def test_live_retention_boundary(resources: Resources, delta: int) -> None:
     from fdb_kafka_bridge.cdc.checkpoint import CheckpointCursor
     from fdb_kafka_bridge.cdc.errors import CDCInvalidCursorError
 
-    client, store, name, prefix = resources
+    client, store, name, prefix, lease = resources
     stream = next(s for s in client.list_cdc_streams() if s.name == name)
     cursor = CheckpointCursor(stream.stream_id, stream.min_version - delta)
     if delta == 2:
@@ -273,14 +281,14 @@ def test_live_retention_boundary(
 
 
 def test_live_parked_consume_is_cancelled_on_stop(
-    resources: tuple[FDBClient, CheckpointStore, bytes, bytes],
+    resources: Resources,
 ) -> None:
     import threading
     import time
 
     from fdb_kafka_bridge.cdc.errors import CDCConsumerClosedError
 
-    client, store, name, prefix = resources
+    client, store, name, prefix, lease = resources
     listener = FDBMutationListener(client, name)
     listener.start()
     failures = []
@@ -323,12 +331,12 @@ def test_live_parked_consume_is_cancelled_on_stop(
 
 
 def test_ack_timeout_cancels_native_future(
-    resources: tuple[FDBClient, CheckpointStore, bytes, bytes],
+    resources: Resources,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fdb_kafka_bridge.cdc.errors import CDCRetryableError
 
-    client, store, name, prefix = resources
+    client, store, name, prefix, lease = resources
     listener = FDBMutationListener(client, name, ack_timeout_seconds=0.01)
     listener.start()
     tr = client.db.create_transaction()

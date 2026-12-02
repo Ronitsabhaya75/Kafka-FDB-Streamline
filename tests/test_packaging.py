@@ -152,4 +152,5 @@ def test_daemon_entrypoint_outside_checkout(installed: InstalledWheel) -> None:
         "assert result.returncode == 0, result.stderr; print(result.stdout)"
     )
     assert "--checkpoint-path" in output
+    assert "--pod-name" in output
     assert "--transactional-id" in output

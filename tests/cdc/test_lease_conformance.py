@@ -10,7 +10,7 @@ from fdb_kafka_bridge.cdc.lease import (
     decode_owner,
     encode_owner,
 )
-from tests.cdc.conftest import LeaseEnv
+from tests.cdc.fake_fdb import LeaseEnv
 
 S = b"stream"
 

@@ -10,6 +10,8 @@ from fdb_kafka_bridge.cdc.errors import (
     CDCInvalidCursorError,
     CDCInvalidRangeError,
     CDCNotSupportedError,
+    CDCRangeConflictError,
+    CDCTerminalError,
 )
 
 MockCursor = namedtuple("MockCursor", ["stream_id", "last_consumed_version"])
@@ -123,6 +125,37 @@ def test_fdb_client_cdc_delegates() -> None:
 
         mock_db.get_read_version.return_value = 123
         assert client.get_read_version() == 123
+
+
+class _NativeError(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(f"fdb error {code}")
+        self.code = code
+
+
+def _registering_client(error: Exception) -> FDBClient:
+    client = FDBClient()
+    db = MagicMock()
+    db.register_cdc_stream.return_value.wait.side_effect = error
+    client._db = db
+    return client
+
+
+def test_register_with_a_different_range_is_a_range_conflict() -> None:
+    native = _NativeError(2000)
+    client = _registering_client(native)
+    with pytest.raises(CDCRangeConflictError) as raised:
+        client.register_cdc_stream("orders", b"a", b"b")
+    assert raised.value.__cause__ is native
+    assert not isinstance(raised.value, CDCTerminalError)
+
+
+def test_register_propagates_other_native_errors_unchanged() -> None:
+    native = _NativeError(1020)
+    client = _registering_client(native)
+    with pytest.raises(_NativeError) as raised:
+        client.register_cdc_stream("orders", b"a", b"b")
+    assert raised.value is native
 
 
 @pytest.mark.parametrize(

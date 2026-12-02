@@ -1,4 +1,4 @@
-"""CheckpointStore fenced by an explicit Lease, and unchanged without one."""
+"""CheckpointStore reads and writes are always fenced by a Lease."""
 
 import pytest
 
@@ -6,7 +6,6 @@ from fdb_kafka_bridge.cdc.checkpoint import (
     CheckpointCursor,
     CheckpointFencedError,
     CheckpointFormatError,
-    CheckpointStore,
 )
 from fdb_kafka_bridge.cdc.lease import (
     Claimed,
@@ -16,7 +15,7 @@ from fdb_kafka_bridge.cdc.lease import (
     encode_owner,
 )
 from tests.cdc import fake_fdb
-from tests.cdc.conftest import LeaseEnv
+from tests.cdc.fake_fdb import LeaseEnv
 
 S = b"stream"
 
@@ -75,11 +74,14 @@ def test_save_loses_to_a_claim_racing_its_commit(lease_env: LeaseEnv) -> None:
 
 def test_v1_record_never_satisfies_a_lease(lease_env: LeaseEnv) -> None:
     store = lease_env.store
-    store.claim(S)
+    owner_id = bytes(range(16))
+    lease_env.put(
+        store.subspace.pack((S, "owner")), lease_env.fdb.tuple.pack((1, 3, owner_id))
+    )
     record = decode_owner(lease_env.get(store.subspace.pack((S, "owner"))))
     assert record is not None and record.version == 1
     with pytest.raises(CheckpointFencedError):
-        store.load(S, Lease(S, record.epoch, record.owner_id))
+        store.load(S, Lease(S, record.epoch, owner_id))
 
 
 def test_unreadable_owner_is_a_format_error(lease_env: LeaseEnv) -> None:
@@ -96,28 +98,27 @@ def test_lease_for_another_stream_is_rejected(lease_env: LeaseEnv) -> None:
 
 def test_non_bytes_stream_name_is_rejected(lease_env: LeaseEnv) -> None:
     store = lease_env.store
+    lease = Lease(b"s", 1, bytes(16))
     for action in (
-        lambda: store.claim("s"),
-        lambda: store.load("s"),
-        lambda: store.save("s", CheckpointCursor(1, 1)),
-        lambda: store.verify_owner("s"),
+        lambda: store.load("s", lease),
+        lambda: store.save("s", CheckpointCursor(1, 1), lease),
+        lambda: store.verify_owner("s", lease),
         lambda: store.delete("s"),
     ):
         with pytest.raises(TypeError):
             action()
 
 
-def test_without_lease_the_process_claim_path_is_unchanged(
-    lease_env: LeaseEnv,
-) -> None:
+def test_a_lease_is_required(lease_env: LeaseEnv) -> None:
     store = lease_env.store
-    assert store.load(S) is None
-    with pytest.raises(CheckpointFencedError, match="Claim"):
-        store.save(S, CheckpointCursor(1, 10))
-    store.claim(S)
-    store.save(S, CheckpointCursor(1, 10))
-    store.verify_owner(S)
-    assert store.load(S) == CheckpointCursor(1, 10)
+    for action in (
+        lambda: store.load(S),
+        lambda: store.save(S, CheckpointCursor(1, 10)),
+        lambda: store.verify_owner(S),
+    ):
+        with pytest.raises(TypeError):
+            action()  # type: ignore[call-arg]  # missing lease on purpose
+    assert lease_env.get(store.subspace.pack((S,))) is None
 
 
 def test_fence_outranks_a_corrupt_stored_cursor(lease_env: LeaseEnv) -> None:
@@ -141,27 +142,6 @@ def test_lease_without_a_16_byte_owner_id_is_rejected(lease_env: LeaseEnv) -> No
     for owner_id in (None, bytes(15)):
         with pytest.raises(ValueError, match="owner_id"):
             store.save(S, CheckpointCursor(1, 10), Lease(S, epoch, owner_id))  # type: ignore[arg-type]  # malformed on purpose
-    assert lease_env.get(store.subspace.pack((S,))) is None
-
-
-def test_process_claim_path_refuses_a_v2_owner_record(lease_env: LeaseEnv) -> None:
-    store = lease_env.store
-    key = store.subspace.pack((S, "owner"))
-    store.claim(S)
-    taker = lease_env.leases("pod-b").claim(S, LeaseValue(lease_env.get(key), 0))
-    assert taker is not None
-    v2 = lease_env.get(key)
-    for action in (
-        lambda: store.save(S, CheckpointCursor(1, 10)),
-        lambda: store.verify_owner(S),
-    ):
-        with pytest.raises(CheckpointFormatError):
-            action()
-    fresh = CheckpointStore(store.client, sink=store.sink, path=store.path)
-    fresh.open()
-    with pytest.raises(CheckpointFormatError):
-        fresh.claim(S)
-    assert lease_env.get(key) == v2
     assert lease_env.get(store.subspace.pack((S,))) is None
 
 

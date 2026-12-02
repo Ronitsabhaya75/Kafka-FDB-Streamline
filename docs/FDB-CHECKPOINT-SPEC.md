@@ -15,10 +15,9 @@ The signal-aware `streamline-daemon` / `python -m fdb_kafka_bridge.bridge` entry
 are included; JSON `--config`, `--checkpoint-backend`, an observability listen address,
 and the package-root `python -m fdb_kafka_bridge` entrypoint remain daemon follow-ups.
 
-A shared file/FDB checkpoint-store interface is deferred. `cdc.cursor_file` retains its
-existing helpers for local/development use; it does not provide the FDB backend's sink
-validation or ownership fence. Use `cdc.checkpoint_path` for the durable daemon. No
-automatic migration between file and FDB progress is provided.
+`cdc.cursor_file` was removed and is now a config error; FDB checkpoints are the only
+backend. File cursors are not imported: a deployment moving off `cursor_file` resumes from
+the stream's `min_version` on its first start and replays retained history.
 
 ## Native client minimum
 
@@ -90,15 +89,14 @@ name. Records do not carry the registration ID; re-registering a name requires a
 explicit downstream replay/reset plan. Kafka transactions add atomic visibility for `read_committed` consumers;
 they do not atomically commit the FDB cursor.
 
-## Backend selection
+## Configuration
 
-The library keeps its existing `cdc.cursor_file` behavior. Configure
-`cdc.checkpoint_path` to enable the FDB backend instead:
+`cdc.checkpoint_path` is required: leases and cursors live in the FDB checkpoint store.
 
 ```python
-from fdb_kafka_bridge.bridge import Bridge, from_dict
+from fdb_kafka_bridge.bridge import from_dict
 
-bridge = Bridge(from_dict({
+config = from_dict({
     "cdc": {
         "stream_name": "orders",
         "begin_key": b"orders:",
@@ -108,19 +106,20 @@ bridge = Bridge(from_dict({
         "checkpoint_retry_limit": 10,
     },
     "kafka": {"bootstrap_servers": "localhost:9092", "topic": "fdb.cdc.orders"},
-}))
+    "pod": {"name": "bridge-0"},
+})
 ```
 
-`cursor_file` and `checkpoint_path` are mutually exclusive. A supplied
-`Bridge(..., checkpoint_store=store)` enables the backend too; the store must use the
-same FDB client. FDB mode requires the bridge to construct its listener from validated
-startup state, so an injected listener is rejected. Rebuilds use the same store and
-revalidate the producer's destination before constructing a replacement listener.
+The pod opens one `CheckpointStore` at pod start, bound to the cached sink identity, and
+shares it with every tenure; each tenure's `Bridge` builds its listener from the
+validated checkpoint (see [failover pool runtime](FAILOVER-SPEC.md#pool-runtime)).
+Rebuilds use the same store and re-run the stream checks before constructing a
+replacement listener.
 
 The existing pipeline phase state is preserved: a transient `CheckpointWriteError`
 retries the checkpoint without re-polling or re-publishing; ack retries skip an already
-successful checkpoint. Format, stream, sink, overlap and regression failures are fatal
-and stop the run loop. Outstanding Kafka commits retain the existing retry/teardown rules.
+successful checkpoint. Format, stream, sink and regression failures block the stream;
+a fenced save drops it ([error mapping](FAILOVER-SPEC.md#error-mapping)).
 
 ## Storage and identity
 
@@ -155,12 +154,10 @@ This replaces the pre-merge experimental Directory Layer layout; existing experi
 checkpoints need an explicit migration/replay plan before switching. No automatic
 fallback can infer whether absent progress is safe.
 
-Current (v1): before loading a checkpoint, a process claims `(raw_stream_name, "owner")`
-once by writing `(1, epoch + 1, random_instance_token)`; rebuilds verify that claim and
-never take ownership back. A retry after an uncertain claim commit reuses its token.
-Unversioned two-field records raise `CheckpointFormatError`.
-Owner record v2, the heartbeat and the conditional claim replace this: see
-[failover lease state](FAILOVER-SPEC.md#lease-state).
+The v1 process claim, which wrote `(1, epoch + 1, random_instance_token)` once per
+process, has been removed. Owner record v2, the heartbeat and the conditional claim
+replace it: see [failover lease state](FAILOVER-SPEC.md#lease-state). v1 records still
+decode as held. Unversioned two-field records raise `CheckpointFormatError`.
 
 Every save reads and validates the owner in the same transaction, even for an equal
 cursor. A takeover conflicts with an in-flight save; subsequent saves by the old owner
@@ -208,16 +205,17 @@ Before stream registration or checkpoint advancement:
 2. Open the plain subspace without writes and reject overlap between its complete prefix
    range and the captured range. Directory Layer metadata needs no exclusion because
    this backend never writes it.
-3. Claim ownership (or verify the existing claim on rebuild), then load the checkpoint.
+3. Claim the stream's lease, then load the checkpoint under it.
 4. Require the saved registration to exist and match. Re-read stream metadata and check
    `last_consumed_version + 1 >= min_version` before restoring an ack. A foreign ack
    beyond this frontier raises `CDCInvalidCursorError`; automatic restart cannot recover
    missing history. The native 1007 refusal is also terminal if retention changes later.
 5. Require an explicit range if the stream does not exist; only then register it.
 
-Ownership is claimed before the saved stream ID and resume cursor are validated, so a
-starter that fails either check still evicts the live owner. Failover retires this
-limitation: claim → checks, and a failed check blocks the stream instead of exiting;
+Steps 1 and 2 run once at pod start (the overlap guard; FDB open or overlap exits 3).
+Step 3 onwards runs per tenure, after the claim commits. Failover retired the old
+limitation that a starter failing a check still evicted the live owner: only a pod that
+won the lease runs the checks, and a failed check blocks the stream instead of exiting;
 see [taking and giving up a stream](FAILOVER-SPEC.md#taking-and-giving-up-a-stream).
 
 An existing stream with no checkpoint logs a warning and uses cluster `min_version`.
@@ -230,8 +228,11 @@ After `pip install .` (and installing the matching FDB client library):
 
 ```bash
 streamline-daemon --stream-name orders --subspace-prefix orders: \
-  --kafka-bootstrap-servers localhost:9092
+  --kafka-bootstrap-servers localhost:9092 --pod-name bridge-0
 ```
+
+Each process is one pod of the pool; run at least two per stream
+([deployment](FAILOVER-SPEC.md#deployment-exit-codes-and-alerts)).
 
 From a checkout, use `PYTHONPATH=.:src:protobuf/gen python -m fdb_kafka_bridge.bridge`.
 The CLI defaults to FDB checkpoints, topic `fdb.cdc.<stream_name>`, and the UTF-8 stream
@@ -245,18 +246,19 @@ Flags override environment variables:
 | `--kafka-bootstrap-servers` | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
 | `--cluster-file` | `FDB_CLUSTER_FILE` | Binding default |
 | `--topic` | `KAFKA_TOPIC` | `fdb.cdc.<stream_name>` |
-| `--transactional-id`¹ | `STREAMLINE_TRANSACTIONAL_ID` | Nontransactional |
+| `--pod-name` | `STREAMLINE_POD_NAME` | Host name |
+| `--transactional-id`¹ | `STREAMLINE_TRANSACTIONAL_ID` | Removed: config error (exit 2) |
 | `--subspace-prefix` | `STREAMLINE_SUBSPACE_PREFIX` | Consume existing stream |
 | `--checkpoint-path` | `STREAMLINE_CHECKPOINT_PATH` | `fdb-kafka-bridge/checkpoints` |
 | `--checkpoint-timeout-s` | `STREAMLINE_CHECKPOINT_TIMEOUT_S` | 5 |
 | `--checkpoint-retry-limit` | `STREAMLINE_CHECKPOINT_RETRY_LIMIT` | 10 |
-| `--flush-timeout-s` | `STREAMLINE_FLUSH_TIMEOUT_S` | 30 |
+| `--flush-timeout-s` | `STREAMLINE_FLUSH_TIMEOUT_S` | 5 (must be < 10, the progress deadline; else exit 2) |
 | `--shutdown-timeout-s` | `STREAMLINE_SHUTDOWN_TIMEOUT_S` | 20 |
 | `--ack-timeout-s` | `STREAMLINE_ACK_TIMEOUT_S` | 5 |
 | `--proxy-consume-poll-timeout-s` | `CDC_PROXY_CONSUME_POLL_TIMEOUT` | 5 |
 | `--max-record-bytes` | `STREAMLINE_MAX_RECORD_BYTES` | Derived from stream-name key |
 
-¹ Failover replaces it with `--transactional-id-prefix`; see
+¹ Slice 4 adds `--transactional-id-prefix` in its place; see
 [Kafka fencing](FAILOVER-SPEC.md#kafka-fencing).
 
 Prefixes are UTF-8 text or `0x`-prefixed hexadecimal bytes. A path is slash-separated
@@ -264,11 +266,13 @@ non-empty tuple-prefix components. The default record cap accounts for the strea
 key and Kafka framing. Explicit caps are validated against that budget; broker/topic
 batch limits must still accommodate the producer's configured message size.
 
-The CLI runs startup and `Bridge.run()` in a worker thread. SIGINT/SIGTERM request
-shutdown; the main thread calls `Bridge.stop(deadline=...)` and restores previous
-signal handlers. The first signal establishes one monotonic deadline shared by cleanup
-and worker join. The default CLI budget is 20 seconds; configure the supervisor or
-Kubernetes termination grace period above that budget (the Kubernetes default is 30s).
+The CLI runs pod start on a worker thread, then the `Pod` loop on the main thread.
+SIGINT/SIGTERM request shutdown: the pod releases every led stream in parallel under one
+monotonic deadline, clears its pod keys and exits 0; previous signal handlers are
+restored. A signal during pod start waits for it at most the budget, then exits 0. The
+default CLI budget is 20 seconds (the library's `pipeline.shutdown_timeout_seconds`
+defaults to 15); configure the process manager or Kubernetes termination grace period
+above that budget (the Kubernetes default is 30s).
 A parked consume future is explicitly cancelled before waiting for the step lock.
 Ack futures have their own timeout. On expiry the listener requests cancellation and
 waits for the future to settle before allowing another operation on that handle. Only
@@ -276,33 +280,30 @@ waits for the future to settle before allowing another operation on that handle.
 Cancellation completion can extend the ack wait beyond its timeout; the separate total
 shutdown deadline still bounds CLI teardown. Checkpoint-before-ack ordering is preserved.
 Teardown never closes handles concurrently with a step.
-An unresponsive dependency causes `TimeoutError` at the total deadline; outstanding
-worker/cleanup threads are daemon threads, so they cannot hold the CLI process open.
+A release that overruns the deadline drops the lease (it goes stale) and the pod still
+exits 0; tenure threads are daemon threads, so they cannot hold the process open.
 The daemon never removes streams or deletes checkpoints on shutdown.
 
 Every new consumer handle retries 2000 only on its first consume (fresh create or
 resume), for at most the configured proxy consume poll timeout. Set this to the actual
 FDB `CDC_PROXY_CONSUME_POLL_TIMEOUT`; setting the CLI environment variable does not
-change the server knob. Subsequent 2000 errors are terminal. Retry waits are
+change the server knob. A later 2000 re-reads the owner record: another tenure means the
+lease was lost (drop), still ours means a foreign consumer (block). Retry waits are
 interruptible by shutdown.
 
-Exit statuses: 0 for clean shutdown, 1 for runtime/dependency failure, shutdown timeout,
-or exhausted checkpoint write retries (including 1031), 2 for invalid configuration,
-3 for deterministic startup/checkpoint/CDC refusals and permanent Kafka
-`MSG_SIZE_TOO_LARGE`. Regression, fencing, invalid resume cursors (also on rebuild),
-unsupported multi-range streams and 1007 refusals require operator action rather than
-automatic retries. A `CDCConsumerClosedError` during a requested SIGINT/SIGTERM stop
-is treated as clean shutdown, including cancellation before a resumed acknowledgement
-is restored. The same exception without a requested signal remains a runtime failure
-(exit 1); unrelated worker failures and teardown errors retain their normal exit codes.
-Under failover, exit 3 shrinks to pod-level checks; stream-level refusals block the
-stream instead. See [error mapping](FAILOVER-SPEC.md#error-mapping) and
-[exit codes](FAILOVER-SPEC.md#deployment-exit-codes-and-alerts).
+Exit statuses:
 
-A worker failure takes precedence over a secondary `stop()` failure: teardown errors are
-logged, but the original worker error and its exit code are preserved. A teardown failure
-without a worker error remains a runtime failure with exit 1. Checkpoint transaction
-timeouts during startup likewise return 1; in the run loop they retry the current phase.
+| Code | Meaning |
+|---|---|
+| 0 | Clean shutdown, including a SIGTERM release or a release that overran the budget |
+| 1 | A renew, watcher or `Pod` loop thread died (no release), or the pod failed unexpectedly |
+| 2 | Invalid configuration, including the removed `cdc.cursor_file` and `kafka.transactional_id` keys and a missing `cdc.checkpoint_path` |
+| 3 | Pod start refused: FDB open failed, or the checkpoint store overlaps a captured range |
+
+Stream-level conditions (regression, fencing, invalid resume cursors, multi-range
+streams, 1007, `MSG_SIZE_TOO_LARGE`, sink mismatch) never exit: the tenure blocks, drops
+or releases the stream. See [error mapping](FAILOVER-SPEC.md#error-mapping) and
+[exit codes](FAILOVER-SPEC.md#deployment-exit-codes-and-alerts).
 
 ## Operator recovery: checkpoint reset
 
@@ -310,7 +311,7 @@ timeouts during startup likewise return 1; in the run loop they retry the curren
 cursor key, does not check ownership, and is not exposed by the CLI. Never use it to
 bypass a live owner's checks or to make a sink mismatch disappear during normal startup.
 
-1. Stop every bridge process for the stream and disable supervisor restarts. A takeover
+1. Stop every pod of the pool and disable process-manager restarts. A takeover
    alone is insufficient: an old process can still have Kafka output in flight.
 2. Preserve the cursor bytes, owner bytes, stream registration/range/retention metadata,
    and original Kafka sink identity before changing anything. Determine whether the
@@ -325,7 +326,7 @@ bypass a live owner's checks or to make a sink mismatch disappear during normal 
    `min_version`. Leave the owner key intact; the replacement process claims a new epoch.
    Corrupt/incompatible owner data requires a separately planned offline migration.
    Owner key semantics under failover: [lease state](FAILOVER-SPEC.md#lease-state).
-5. Start one bridge process against the agreed sink and verify end-to-end progress and
+5. Start the pool against the agreed sink and verify end-to-end progress and
    downstream state before re-enabling automatic restarts. Keep the preserved metadata
    with the recovery record.
 
@@ -353,22 +354,21 @@ means every pod, not just the leader.
 
 ## Scope and verification
 
-A single-process deployment uses `replicas: 1` and `strategy: Recreate`. Owner fencing
-protects checkpoint writes during accidental overlap, but cannot retract old in-flight
-Kafka records or native acknowledgements. A failover pool deploys per
-[failover deployment](FAILOVER-SPEC.md#deployment-exit-codes-and-alerts). All deployments of a stream must use the same checkpoint path and sink. A sink
+Deploy per [failover deployment](FAILOVER-SPEC.md#deployment-exit-codes-and-alerts).
+Lease fencing protects checkpoint writes and acks, but cannot retract a zombie's in-flight
+Kafka records. All deployments of a stream must use the same checkpoint path and sink. A sink
 change needs an explicit replay/backfill plan; deleting progress does not recover history
 that was already acknowledged. A stalled stream retains TLog history, so monitor progress
 and repeated failures.
 
-Unit tests cover backend wiring, sink changes during rebuild, retry-in-place, CLI
-precedence and signal cleanup. Live tests use real FDB transactions for monotonic saves,
+Unit tests cover backend wiring, retry-in-place, CLI precedence and signal cleanup. Live tests use real FDB transactions for monotonic saves,
 sink mismatches, corruption, overlap rejection, retry exhaustion, ownership takeover,
 commit-unknown recovery, retention boundaries and restart crash windows.
 FDB-to-Kafka tests verify split version batches, partition ordering, both producer modes,
 rejected publication recovery, and CLI restart. Packaging tests invoke the installed
 entrypoint outside the source tree. The bridge CI job runs the live suite with 100%
-branch coverage on the checkpoint module.
+branch coverage on the checkpoint and lease modules; the `test-failover` job runs the
+multi-process pod cases ([failover tests](FAILOVER-SPEC.md#tests-and-acceptance)).
 
 ```bash
 docker compose -f .devcontainer/docker-compose.yml up -d app kafka

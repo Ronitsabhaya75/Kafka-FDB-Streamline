@@ -30,6 +30,7 @@ from fdb_kafka_bridge.cdc.errors import (
     CDCInvalidCursorError,
     CDCInvalidRangeError,
     CDCNotSupportedError,
+    CDCRangeConflictError,
     CDCRetryableError,
     CDCTerminalError,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "CDCInvalidCursorError",
     "CDCInvalidRangeError",
     "CDCNotSupportedError",
+    "CDCRangeConflictError",
     "CDCRetryableError",
     "CDCTerminalError",
     "DEFAULT_CDC_API_VERSION",

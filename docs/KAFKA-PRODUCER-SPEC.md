@@ -160,6 +160,14 @@ default, 1,048,588, satisfies it.
 - Without the purge, pending delivery callbacks would keep the wrapper (and its
   librdkafka threads) alive indefinitely, retrying forever under
   `message.timeout.ms=0`.
+- `purge()` drops queued and in-flight messages without closing, from any thread
+  (a dropped tenure stops its producer this way; see
+  [FAILOVER-SPEC](FAILOVER-SPEC.md#taking-and-giving-up-a-stream)). Purged messages
+  report purge errors, so the producer is only fit to be closed afterwards. It is a
+  no-op once closed and never raises.
+- `prewarm(topic, timeout=10.0)` fetches the topic's metadata so the first produce
+  to it does not wait on a metadata lookup. Raises `RuntimeError` when closed or
+  fatal, and `KafkaException` if the lookup fails.
 
 ## Tests
 

@@ -20,6 +20,7 @@ from fdb_kafka_bridge.cdc.checkpoint import (
     SinkIdentity,
 )
 from fdb_kafka_bridge.cdc.client import FDBClient
+from fdb_kafka_bridge.cdc.lease import Lease, Leases
 
 pytestmark = [
     pytest.mark.integration,
@@ -47,36 +48,43 @@ def store() -> Iterator[CheckpointStore]:
         client.close()
 
 
+def _claim(store: CheckpointStore, name: bytes = b"s") -> Lease:
+    claimed = Leases(store, pod_name="test").claim(name)
+    assert claimed is not None
+    return claimed.lease
+
+
 def test_live_store_guards_and_restart(store: CheckpointStore) -> None:
     store.open(create=False)
-    assert store.load(b"s") is None
     assert store.key_range()
-    store.claim(b"s")
+    lease = _claim(store)
+    assert store.load(b"s", lease) is None
     store.open()
-    assert store.load(b"s") is None
+    assert store.load(b"s", lease) is None
     initial = CheckpointCursor(2**64 - 1, 10)
-    store.save(b"s", initial)
-    store.save(b"s", initial)
+    store.save(b"s", initial, lease)
+    store.save(b"s", initial, lease)
     reopened = CheckpointStore(store.client, sink=store.sink, path=store.path)
     reopened.open(create=False)
-    assert reopened.load(b"s") == initial
-    store.save(b"s", CheckpointCursor(initial.stream_id, 11))
+    assert reopened.load(b"s", lease) == initial
+    store.save(b"s", CheckpointCursor(initial.stream_id, 11), lease)
     with pytest.raises(CheckpointRegressionError):
-        store.save(b"s", initial)
+        store.save(b"s", initial, lease)
     with pytest.raises(CheckpointStreamMismatchError):
-        store.save(b"s", CheckpointCursor(1, 12))
-    assert store.load(b"s") == CheckpointCursor(initial.stream_id, 11)
+        store.save(b"s", CheckpointCursor(1, 12), lease)
+    assert store.load(b"s", lease) == CheckpointCursor(initial.stream_id, 11)
     store.delete(b"s")
-    assert store.load(b"s") is None
+    assert store.load(b"s", lease) is None
 
 
 @pytest.mark.parametrize("value", [b"bad", b"", b"\x15\x02", b"\x00", b"\x21\x00"])
 def test_corrupt_value_rejected(store: CheckpointStore, value: bytes) -> None:
     store.open()
+    lease = _claim(store)
     key = store.subspace.pack((b"s",))
     store.client.db[key] = value
     with pytest.raises(CheckpointFormatError):
-        store.load(b"s")
+        store.load(b"s", lease)
 
 
 def test_overlap_refuses_without_allocation(store: CheckpointStore) -> None:
@@ -134,137 +142,32 @@ def test_sink_identity_blocks_load_and_save(
 
     store.open()
     cursor = CheckpointCursor(1, 10)
-    store.claim(b"s")
-    store.save(b"s", cursor)
+    lease = _claim(store)
+    store.save(b"s", cursor, lease)
     other = CheckpointStore(store.client, sink=sink, path=store.path)
     other.open(create=False)
     with pytest.raises(CheckpointSinkMismatchError):
-        other.load(b"s")
+        other.load(b"s", lease)
     with pytest.raises(CheckpointSinkMismatchError):
-        other.save(b"s", CheckpointCursor(1, 11))
-    assert store.load(b"s") == cursor
+        other.save(b"s", CheckpointCursor(1, 11), lease)
+    assert store.load(b"s", lease) == cursor
 
 
-def test_takeover_fences_equal_save_load_and_rebuild(store: CheckpointStore) -> None:
-    from fdb_kafka_bridge.cdc.checkpoint import CheckpointFencedError
-
-    store.open()
-    with pytest.raises(CheckpointFencedError, match="Claim"):
-        store.save(b"s", CheckpointCursor(1, 10))
-    store.claim(b"s")
-    store.save(b"s", CheckpointCursor(1, 10))
-    store.claim(b"s")
-    replacement = CheckpointStore(store.client, sink=store.sink, path=store.path)
-    replacement.open()
-    replacement.claim(b"s")
-    assert replacement.load(b"s") == CheckpointCursor(1, 10)
-    for action in (
-        lambda: store.save(b"s", CheckpointCursor(1, 10)),
-        lambda: store.save(b"s", CheckpointCursor(1, 11)),
-        lambda: store.load(b"s"),
-        lambda: store.claim(b"s"),
-        lambda: store.verify_owner(b"s"),
-    ):
-        with pytest.raises(CheckpointFencedError):
-            action()
-    replacement.save(b"s", CheckpointCursor(1, 11))
-    assert replacement.load(b"s") == CheckpointCursor(1, 11)
-
-
-def test_removed_owner_is_fatal(store: CheckpointStore) -> None:
-    from fdb_kafka_bridge.cdc.checkpoint import CheckpointFencedError
-
-    store.open()
-    store.claim(b"s")
-    del store.client.db[store.subspace.pack((b"s", "owner"))]
-    with pytest.raises(CheckpointFencedError):
-        store.save(b"s", CheckpointCursor(1, 10))
-
-
-@pytest.mark.parametrize("value", [b"bad", b"", b"\x15\x01", b"\x00", b"\x21\x00"])
-def test_corrupt_owner_is_fatal(store: CheckpointStore, value: bytes) -> None:
-    store.open()
-    store.client.db[store.subspace.pack((b"s", "owner"))] = value
-    with pytest.raises(CheckpointFormatError, match="owner"):
-        store.claim(b"s")
-
-
-def test_unversioned_owner_is_rejected(store: CheckpointStore) -> None:
+def test_unversioned_owner_is_unreadable(store: CheckpointStore) -> None:
     from uuid import uuid4
 
     fdb = import_module("fdb")
     store.open()
-    store.client.db[store.subspace.pack((b"s", "owner"))] = fdb.tuple.pack(
-        (1, uuid4().bytes)
-    )
-    with pytest.raises(CheckpointFormatError, match="owner"):
-        store.claim(b"s")
-
-
-def test_claim_writes_versioned_owner(store: CheckpointStore) -> None:
-    fdb = import_module("fdb")
-    store.open()
-    store.claim(b"s")
-    fields = fdb.tuple.unpack(store.client.db[store.subspace.pack((b"s", "owner"))])
-    assert fields[0] == 1
-    assert fields[1] == 1
-    assert isinstance(fields[2], bytes) and len(fields[2]) == 16
+    token = uuid4().bytes
+    store.client.db[store.subspace.pack((b"s", "owner"))] = fdb.tuple.pack((1, token))
+    with pytest.raises(CheckpointFormatError):
+        store.verify_owner(b"s", Lease(b"s", 1, token))
+    assert Leases(store, pod_name="test").claim(b"s") is None
 
 
 def test_unopened_subspace_is_rejected(store: CheckpointStore) -> None:
     with pytest.raises(CheckpointError, match="not open"):
         store.key_range()
-
-
-def test_claim_reconciles_commit_unknown(
-    store: CheckpointStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from unittest.mock import MagicMock
-
-    fdb = import_module("fdb")
-    create = store.client.db.create_transaction
-    first = True
-
-    def transaction() -> Any:
-        tr = create()
-        commit = tr.commit
-
-        def uncertain_commit() -> Any:
-            future = commit()
-
-            def wait() -> None:
-                nonlocal first
-                future.wait()
-                if first:
-                    first = False
-                    raise fdb.FDBError(1021)
-
-            return MagicMock(wait=wait)
-
-        tr.commit = uncertain_commit
-        return tr
-
-    store.open()
-    monkeypatch.setattr(store.client.db, "create_transaction", transaction)
-    store.claim(b"s")
-    assert store._owners[b"s"][0] == 1
-    store.verify_owner(b"s")
-
-
-def test_save_conflicts_with_owner_takeover(store: CheckpointStore) -> None:
-    fdb = import_module("fdb")
-    store.open()
-    store.claim(b"s")
-    store.save(b"s", CheckpointCursor(1, 10))
-    tr = store.client.db.create_transaction()
-    store._check_owner(tr, b"s")
-    replacement = CheckpointStore(store.client, sink=store.sink, path=store.path)
-    replacement.open()
-    replacement.claim(b"s")
-    tr[store.subspace.pack((b"s",))] = fdb.tuple.pack((1, 1, 11, "cluster", "topic"))
-    with pytest.raises(fdb.FDBError) as error:
-        tr.commit().wait()
-    assert error.value.code == 1020
 
 
 def test_transaction_timeout_is_write_error(store: CheckpointStore) -> None:
@@ -328,7 +231,7 @@ def test_timeout_save_retries_checkpoint_without_republication(
     from fdbkafka.cdc.v1 import mutations_pb2
 
     store.open()
-    store.claim(b"s")
+    lease = _claim(store)
     run_transaction = store.run_transaction
     first = True
 
@@ -354,42 +257,80 @@ def test_timeout_save_retries_checkpoint_without_republication(
     listener.get_position.return_value = CheckpointCursor(1, 10)
     producer.transactional = False
     pipeline = BridgePipeline(
-        listener, producer, "topic", lambda cursor: store.save(b"s", cursor)
+        listener, producer, "topic", lambda cursor: store.save(b"s", cursor, lease)
     )
     with pytest.raises(CheckpointWriteError) as error:
         pipeline.step()
     assert error.value.__cause__.code == 1031
     listener.acknowledge.assert_not_called()
-    assert store.load(b"s") is None
+    assert store.load(b"s", lease) is None
     assert pipeline.step() == 1
     listener.poll_records.assert_called_once()
     producer.produce.assert_called_once()
     listener.acknowledge.assert_called_once()
-    assert store.load(b"s") == CheckpointCursor(1, 10)
+    assert store.load(b"s", lease) == CheckpointCursor(1, 10)
 
 
-@pytest.mark.parametrize("record", ["cursor", "owner"])
-def test_truncated_tuple_returns_terminal_cli_exit(
-    store: CheckpointStore, monkeypatch: pytest.MonkeyPatch, record: str
-) -> None:
+def test_truncated_cursor_blocks_the_tenure(store: CheckpointStore) -> None:
+    import threading
     from unittest.mock import MagicMock
 
-    from fdb_kafka_bridge.bridge.cli import main
     from fdb_kafka_bridge.bridge.config import from_dict
     from fdb_kafka_bridge.bridge.pipeline import Bridge
+    from fdb_kafka_bridge.bridge.startup import StreamSpec
+    from fdb_kafka_bridge.bridge.tenure import Tenure, TenureOutcome
+    from fdb_kafka_bridge.cdc.lease import SystemClock
 
     store.open()
-    key = (b"s",) if record == "cursor" else (b"s", "owner")
-    store.client.db[store.subspace.pack(key)] = b"\x21\x00"
-    config = from_dict(
-        {
-            "cdc": {"stream_name": "s", "begin_key": b"s/", "end_key": b"s0"},
-            "kafka": {"topic": "topic"},
-        }
-    )
-    producer = MagicMock()
-    producer.transactional = False
-    producer.cluster_id.return_value = "cluster"
-    bridge = Bridge(config, checkpoint_store=store, producer=producer)
-    monkeypatch.setattr("fdb_kafka_bridge.bridge.cli.Bridge", lambda config: bridge)
-    assert main(["--stream-name", "s"]) == 3
+    client = store.client
+    client.register_cdc_stream(b"s", b"s/", b"s0")
+    try:
+        leases = Leases(store, pod_name="test")
+        claimed = leases.claim(b"s")
+        assert claimed is not None
+        store.client.db[store.subspace.pack((b"s",))] = b"\x21\x00"
+        tenure = Tenure(claimed.lease, threading.Event(), claimed.started)
+        producer = MagicMock()
+        producer.transactional = False
+        clock = SystemClock()
+
+        class Renewing:
+            # No renew thread here: keep the self-drop deadline in the future.
+            def monotonic(self) -> float:
+                tenure.last_ok_start = clock.monotonic()
+                return clock.monotonic()
+
+            def sleep(self, seconds: float) -> None:
+                clock.sleep(seconds)
+
+            def wait(self, event: threading.Event, timeout: float) -> bool:
+                # The first wait is the blocked recheck: shut down instead.
+                bridge.request_release("shutdown", clock.monotonic() + 5)
+                return event.is_set()
+
+        bridge = Bridge(
+            tenure,
+            StreamSpec(b"s", "topic", (b"s/", b"s0")),
+            from_dict(
+                {
+                    "cdc": {"stream_name": "s", "checkpoint_path": ["c"]},
+                    "kafka": {"topic": "topic"},
+                }
+            ),
+            client=client,
+            store=store,
+            leases=leases,
+            producer=producer,
+            producer_factory=MagicMock,
+            clock=Renewing(),
+        )
+        assert bridge.run() == TenureOutcome("released", "shutdown", failed=False)
+        assert bridge.blocked_reason == "checkpoint_format"
+    finally:
+        client.remove_cdc_stream(b"s")
+
+
+def test_truncated_owner_record_is_never_claimed(store: CheckpointStore) -> None:
+    store.open()
+    store.client.db[store.subspace.pack((b"s", "owner"))] = b"\x21\x00"
+    assert Leases(store, pod_name="test").claim(b"s") is None

@@ -1,24 +1,17 @@
-"""Production CLI configuration, supervisor codes and signal-driven cleanup."""
+"""Production CLI configuration, process exit codes and signal handling."""
 
 import os
 import signal
 import threading
-from unittest.mock import MagicMock, patch
+import time
+from typing import Any
+from unittest.mock import patch
 
 import pytest
-from confluent_kafka import KafkaError, KafkaException
 
-from fdb_kafka_bridge.bridge.cli import load_config, main, run_daemon
-from fdb_kafka_bridge.bridge.config import from_dict
-from fdb_kafka_bridge.bridge.startup import StartupError
-from fdb_kafka_bridge.cdc.checkpoint import (
-    CheckpointError,
-    CheckpointFencedError,
-    CheckpointRegressionError,
-    CheckpointSinkMismatchError,
-    CheckpointWriteError,
-)
-from fdb_kafka_bridge.cdc.errors import CDCInvalidCursorError, CDCTerminalError
+from fdb_kafka_bridge.bridge.cli import load_config, main, run_pod
+from fdb_kafka_bridge.bridge.config import BridgeConfig, from_dict
+from fdb_kafka_bridge.bridge.pod import PodStartRefusedError
 
 
 def test_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -33,18 +26,34 @@ def test_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.cdc.begin_key == b"\x00\xff"
     assert cfg.cdc.end_key == b"\x01"
     assert cfg.cdc.checkpoint_path == ("fdb-kafka-bridge", "checkpoints")
-    cfg = load_config(
-        [
-            "--topic",
-            "custom",
-            "--transactional-id",
-            "tx",
-            "--subspace-prefix",
-            "orders:",
-        ]
-    )
-    assert cfg.kafka.topic == "custom" and cfg.kafka.transactional_id == "tx"
+    assert cfg.pipeline.flush_timeout_seconds == 5.0
+    cfg = load_config(["--topic", "custom", "--subspace-prefix", "orders:"])
+    assert cfg.kafka.topic == "custom"
     assert cfg.cdc.begin_key == b"orders:"
+
+
+def test_pod_name_flag_beats_env_beats_host_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("socket.gethostname", lambda: "host-1")
+    assert load_config(["--stream-name", "s"]).pod.name == "host-1"
+    monkeypatch.setenv("STREAMLINE_POD_NAME", "env-pod")
+    assert load_config(["--stream-name", "s"]).pod.name == "env-pod"
+    cfg = load_config(["--stream-name", "s", "--pod-name", "flag-pod"])
+    assert cfg.pod.name == "flag-pod"
+
+
+def test_transactional_id_flag_or_env_is_a_config_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        load_config(["--stream-name", "s", "--transactional-id", "tx"])
+    assert error.value.code == 2
+    assert "transactional_id_prefix" in capsys.readouterr().err
+    monkeypatch.setenv("STREAMLINE_TRANSACTIONAL_ID", "tx")
+    with pytest.raises(SystemExit) as error:
+        load_config(["--stream-name", "s"])
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize(
@@ -56,95 +65,18 @@ def test_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         ["--stream-name", "s", "--subspace-prefix", "0xffff"],
         ["--stream-name", "s", "--checkpoint-path", "a//b"],
         ["--stream-name", "s", "--flush-timeout-s", "nan"],
+        ["--stream-name", "s", "--flush-timeout-s", "10"],
         ["--stream-name", "s", "--shutdown-timeout-s", "inf"],
         ["--stream-name", "s", "--topic", "a/b"],
         ["--stream-name", "s", "--max-record-bytes", "0"],
         ["--stream-name", "s", "--checkpoint-retry-limit", "-1"],
+        ["--stream-name", "s", "--pod-name", " "],
     ],
 )
 def test_invalid_flags(args: list[str]) -> None:
     with pytest.raises(SystemExit) as error:
         load_config(args)
     assert error.value.code == 2
-
-
-def _msg_size_too_large() -> KafkaException:
-    err = MagicMock()
-    err.code = MagicMock(return_value=KafkaError.MSG_SIZE_TOO_LARGE)
-    return KafkaException(err)
-
-
-@pytest.mark.parametrize(
-    ("error", "code"),
-    [
-        (None, 0),
-        (RuntimeError("broker"), 1),
-        (StartupError("range"), 3),
-        (CheckpointSinkMismatchError("sink"), 3),
-        (CheckpointRegressionError("older"), 3),
-        (CheckpointFencedError("owner changed"), 3),
-        (CheckpointError("permanent"), 3),
-        (CheckpointWriteError("transient"), 1),
-        (CDCInvalidCursorError("invalid"), 3),
-        (CDCTerminalError("old", code=1007), 3),
-        (CDCTerminalError("collision", code=2000), 3),
-        (_msg_size_too_large(), 3),
-    ],
-)
-def test_exit_codes(error: Exception | None, code: int) -> None:
-    with patch("fdb_kafka_bridge.bridge.cli.run_daemon", side_effect=error):
-        assert main(["--stream-name", "s"]) == code
-
-
-def test_worker_failure_cleanup_and_signal_restore() -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    bridge.run.side_effect = RuntimeError("worker failed")
-    previous = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(RuntimeError, match="worker failed"):
-        run_daemon(bridge)
-    bridge.stop.assert_called_once()
-    assert signal.getsignal(signal.SIGTERM) == previous
-
-
-def test_start_failure_cleanup() -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    bridge.start.side_effect = RuntimeError("start failed")
-    with pytest.raises(RuntimeError, match="start failed"):
-        run_daemon(bridge)
-    bridge.stop.assert_called_once()
-
-
-def test_stop_failure_preserves_worker_error() -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    bridge.start.side_effect = StartupError("range mismatch")
-    bridge.stop.side_effect = TimeoutError("teardown stalled")
-    previous = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(StartupError, match="range mismatch"):
-        run_daemon(bridge)
-    bridge.stop.assert_called_once()
-    assert signal.getsignal(signal.SIGTERM) == previous
-
-
-def test_sigterm_requests_shutdown_and_cleans_up() -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    stopped = threading.Event()
-    bridge.request_shutdown.side_effect = stopped.set
-    bridge.stop.side_effect = lambda **_: stopped.set()
-
-    def run() -> None:
-        os.kill(os.getpid(), signal.SIGTERM)
-        assert stopped.wait(5)
-
-    bridge.run.side_effect = run
-    previous = signal.getsignal(signal.SIGTERM)
-    run_daemon(bridge)
-    bridge.request_shutdown.assert_called_once()
-    bridge.stop.assert_called_once()
-    assert signal.getsignal(signal.SIGTERM) == previous
 
 
 def test_cli_operation_timeout_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,101 +100,125 @@ def test_cli_operation_timeout_configuration(monkeypatch: pytest.MonkeyPatch) ->
     assert cfg.pipeline.shutdown_timeout_seconds < 30
 
 
-def test_signal_during_startup_uses_total_join_deadline() -> None:
-    import time
-
-    bridge = MagicMock()
-    bridge.config = from_dict(
-        {"cdc": {"stream_name": "s"}, "pipeline": {"shutdown_timeout_seconds": 0.05}}
+@pytest.mark.parametrize(
+    ("outcome", "code"),
+    [(0, 0), (1, 1), (3, 3), (RuntimeError("bug"), 1)],
+)
+def test_main_returns_the_pod_exit_code(outcome: int | Exception, code: int) -> None:
+    kwargs: dict[str, Any] = (
+        {"side_effect": outcome}
+        if isinstance(outcome, Exception)
+        else {"return_value": outcome}
     )
+    with patch("fdb_kafka_bridge.bridge.cli.run_pod", **kwargs):
+        assert main(["--stream-name", "s"]) == code
+
+
+def _config(shutdown: float = 5.0) -> BridgeConfig:
+    return from_dict(
+        {
+            "cdc": {"stream_name": "s", "checkpoint_path": ["c"]},
+            "pipeline": {"shutdown_timeout_seconds": shutdown},
+        }
+    )
+
+
+class FakePod:
+    """Stands in for ``Pod``; ``run`` plays a scripted body."""
+
+    def __init__(self, body: Any) -> None:
+        self.body = body
+        self.stopped = threading.Event()
+
+    def request_stop(self) -> None:
+        self.stopped.set()
+
+    def run(self) -> int:
+        return int(self.body(self))
+
+
+def _run(
+    start: Any, body: Any = lambda pod: 0, *, shutdown: float = 5.0
+) -> tuple[int, list[FakePod]]:
+    pods: list[FakePod] = []
+
+    def build(config: BridgeConfig, handles: object, **_: object) -> FakePod:
+        pods.append(FakePod(body))
+        return pods[-1]
+
+    previous = signal.getsignal(signal.SIGTERM)
+    code = run_pod(_config(shutdown), start=start, pod_factory=build)
+    assert signal.getsignal(signal.SIGTERM) == previous
+    return code, pods
+
+
+@pytest.mark.parametrize("reason", ["fdb_open", "overlap"])
+def test_refused_pod_start_exits_three(
+    reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+
+    def start(config: BridgeConfig, **_: object) -> None:
+        raise PodStartRefusedError(reason, "refused")
+
+    code, pods = _run(start)
+    assert code == 3 and pods == []
+    assert f"pod_exit code=3 reason={reason}" in caplog.text
+
+
+def test_unexpected_pod_start_failure_exits_one(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def start(config: BridgeConfig, **_: object) -> None:
+        raise RuntimeError("bug")
+
+    assert _run(start)[0] == 1
+    assert 'pod_thread_died thread=pod error="RuntimeError: bug"' in caplog.text
+
+
+def test_sigterm_during_pod_start_exits_zero_without_a_pod() -> None:
+    def start(config: BridgeConfig, *, stop: threading.Event, **_: object) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert stop.wait(5)
+        return None
+
+    assert _run(start) == (0, [])
+
+
+def test_hung_pod_start_still_exits_zero_within_the_shutdown_budget() -> None:
     release = threading.Event()
 
-    def start() -> None:
+    def start(config: BridgeConfig, **_: object) -> None:
         os.kill(os.getpid(), signal.SIGTERM)
-        release.wait(2)
+        release.wait(5)  # a native call that ignores stop
 
-    bridge.start.side_effect = start
-    previous = signal.getsignal(signal.SIGTERM)
     began = time.monotonic()
     try:
-        with pytest.raises(RuntimeError, match="shutdown budget"):
-            run_daemon(bridge)
-        assert time.monotonic() - began < 0.3
-        assert signal.getsignal(signal.SIGTERM) == previous
+        assert _run(start, shutdown=0.05) == (0, [])
+        assert time.monotonic() - began < 1.0
     finally:
         release.set()
 
 
-@pytest.mark.parametrize("phase", ["start", "run"])
-@pytest.mark.parametrize(
-    "error", [StartupError("unsafe stream"), RuntimeError("worker failed")]
-)
-def test_worker_error_survives_teardown_failure(
-    phase: str, error: Exception, caplog: pytest.LogCaptureFixture
-) -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    getattr(bridge, phase).side_effect = error
-    bridge.stop.side_effect = TimeoutError("teardown expired")
-    previous = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(type(error)) as raised:
-        run_daemon(bridge)
-    assert raised.value is error
-    assert "Bridge teardown failed" in caplog.text
-    assert "teardown expired" in caplog.text
-    assert signal.getsignal(signal.SIGTERM) == previous
-
-
-@pytest.mark.parametrize(
-    "error,expected",
-    [(StartupError("unsafe"), 3), (CheckpointWriteError("FDB timeout"), 1)],
-)
-def test_main_preserves_worker_exit_code_when_stop_fails(
-    error: Exception, expected: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    bridge.start.side_effect = error
-    bridge.stop.side_effect = TimeoutError("teardown expired")
-    with patch("fdb_kafka_bridge.bridge.cli.Bridge", return_value=bridge):
-        assert main(["--stream-name", "s"]) == expected
-    assert str(error) in caplog.text
-    assert "teardown expired" in caplog.text
-
-
-def test_teardown_error_propagates_when_worker_succeeds() -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    error = TimeoutError("teardown expired")
-    bridge.stop.side_effect = error
-    with pytest.raises(TimeoutError) as raised:
-        run_daemon(bridge)
-    assert raised.value is error
-
-
-@pytest.mark.parametrize("phase", ["start", "run"])
-def test_unexpected_consumer_closure_is_still_a_failure(phase: str) -> None:
-    from fdb_kafka_bridge.cdc.errors import CDCConsumerClosedError
-
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-    error = CDCConsumerClosedError("unexpected closure")
-    getattr(bridge, phase).side_effect = error
-    with patch("fdb_kafka_bridge.bridge.cli.Bridge", return_value=bridge):
-        assert main(["--stream-name", "s"]) == 1
-    bridge.stop.assert_called_once()
-
-
-@pytest.mark.parametrize("error", [StartupError("unsafe"), RuntimeError("failed")])
-def test_signal_does_not_hide_unrelated_startup_failures(error: Exception) -> None:
-    bridge = MagicMock()
-    bridge.config = from_dict({"cdc": {"stream_name": "s"}})
-
-    def start() -> None:
+def test_pod_runs_after_start_and_sigterm_requests_its_stop() -> None:
+    def body(pod: FakePod) -> int:
         os.kill(os.getpid(), signal.SIGTERM)
-        raise error
+        assert pod.stopped.wait(5)
+        return 0
 
-    bridge.start.side_effect = start
-    with pytest.raises(type(error)) as raised:
-        run_daemon(bridge)
-    assert raised.value is error
+    code, (pod,) = _run(lambda config, **_: object(), body)
+    assert code == 0 and pod.stopped.is_set()
+
+
+def test_sigterm_racing_the_end_of_pod_start_still_stops_the_pod() -> None:
+    def start(config: BridgeConfig, *, stop: threading.Event, **_: object) -> object:
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert stop.wait(5)
+        return object()  # start finished anyway
+
+    code, (pod,) = _run(start, lambda pod: 0 if pod.stopped.is_set() else 9)
+    assert code == 0
+
+
+def test_pod_exit_code_is_returned() -> None:
+    assert _run(lambda config, **_: object(), lambda pod: 1)[0] == 1

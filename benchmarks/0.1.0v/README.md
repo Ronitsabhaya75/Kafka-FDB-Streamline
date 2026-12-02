@@ -2,6 +2,8 @@
 
 This directory contains the complete end-to-end performance, endurance, and durability benchmarks for the **Kafka-FDB-Streamline v0.1.0** release.
 
+> **Frozen.** The harness targets v0.1.0 (`cdc.cursor_file`, `Bridge(config)`) and does not run against the pool runtime, where `cursor_file` is a config error and each claim builds its own `Bridge`. It is kept as the record of the v0.1.0 results.
+
 The benchmark harness ([`bench_e2e.py`](bench_e2e.py)) runs a live concurrent writer workload against the FoundationDB CDC stream and the Kafka bridge pipeline, measuring real-path throughput, commit-to-ack latencies, CDC read-head lag, and disk checkpoint durability without simulated delays or mocked network calls.
 
 Each results JSON is a **single run** on the environment below. Latency and lag vary across runs at the same target rate; the tables quote the committed artifact for that cell, not a multi-run aggregate.

@@ -2,7 +2,7 @@
 
 The bridge module provides two complementary layers:
 1. `fdb_kafka_bridge.bridge.BridgePipeline`: A single-step coordinator that processes one CDC reply: poll, produce, flush or commit, checkpoint `get_position()`, then acknowledge.
-2. `fdb_kafka_bridge.bridge.Bridge`: An autonomous streaming daemon that manages connection lifecycles, background execution, error recovery, cursor persistence, and metrics collection.
+2. `fdb_kafka_bridge.bridge.Bridge`: One tenure of one stream under a claimed lease: stream checks, first consume, the run loop with error recovery and metrics, then release or drop. The `Pod` loop ([failover](FAILOVER-SPEC.md#pool-runtime)) builds one per claim.
 
 ```
 FDB CDC → poll_records() → produce() × N → flush_or_raise() / commit_transaction()
@@ -28,7 +28,7 @@ checkpoint(get_position())
 acknowledge FDB
 ```
 
-`BufferError`, `KafkaException`, or `TimeoutError` closes the producer and does not checkpoint or acknowledge. `close()` flushes and then purges queued messages. Because some messages may have reached the broker, downstream consumers may see duplicate records upon replay, but at-least-once is preserved because FDB is not acknowledged. The caller must replace the producer, close the listener, and resume from the last checkpoint.
+`BufferError`, `KafkaException`, or `TimeoutError` closes the producer with `close(timeout=0)` and does not checkpoint or acknowledge. The zero timeout purges queued and in-flight messages at once: with `message.timeout.ms=0` a longer close waits its full timeout on an unreachable broker and eats the progress window. Because some messages may have reached the broker, downstream consumers may see duplicate records upon replay, but at-least-once is preserved because FDB is not acknowledged. The caller must replace the producer, close the listener, and resume from the last checkpoint.
 
 ### Transactional mode
 
@@ -44,7 +44,7 @@ acknowledge FDB
 |--------------|--------|
 | `fatal()` | `mark_fatal()`, no abort, no ack. Replace the producer and close the listener. |
 | `txn_requires_abort()`, or not retriable | `abort_transaction()`, no ack. Close the listener and resume from checkpoint (producer is reusable). |
-| `retriable()` within the budget | `commit_transaction()` again. |
+| `retriable()` within the budget | `commit_transaction()` again, unless the attempt could not finish before the `deadline` callable's time (the `Bridge` passes its progress deadline); then raise as below. |
 | `retriable()` after the budget | Leave the transaction open and raise. Call `step()` again. Do not `close()` the producer: that aborts a commit which may still be finishing. |
 
 A produce failure or non-fatal abort-required commit failure aborts the open transaction unless the error is fatal. FDB is not acknowledged. After an abort, the transactional producer remains reusable: close the listener and resume from the last checkpoint with the existing producer.
@@ -77,86 +77,56 @@ If the checkpoint or the acknowledgement budget fails after delivery, the next `
 
 ---
 
-## 2. Autonomous Daemon (`Bridge`)
+## 2. Per-tenure `Bridge`
 
-`fdb_kafka_bridge.bridge.Bridge` orchestrates continuous streaming with declarative configuration:
+`fdb_kafka_bridge.bridge.Bridge` runs one tenure of one stream, configured declaratively:
 
 ### Configuration (`BridgeConfig`)
 
 Parsed via `from_dict(data)`:
 - `fdb`: `api_version` (default 800), `cluster_file` (optional path).
-- `cdc`: `stream_name` (required; empty or whitespace-only is rejected), `begin_key` / `end_key` (paired hex strings or bytes, `begin_key < end_key`), `max_record_bytes` (optional; `None` derives it from the stream name, see [CDC spec](CDC-CONSUMER-SPEC.md)), `cursor_file` (optional path), `checkpoint_path` (optional tuple/list of directory-prefix components, mutually exclusive with `cursor_file`), `checkpoint_timeout_seconds` (default 5), `checkpoint_retry_limit` (default 10), `ack_timeout_seconds` (default 5), `proxy_consume_poll_timeout_seconds` (default 5; match the server knob).
-- `kafka`: `bootstrap_servers`, `topic`, `transactional_id` (optional non-empty string; setting it enables transactional mode). Failover replaces it with `transactional_id_prefix` ([Kafka fencing](FAILOVER-SPEC.md#kafka-fencing)).
-- `pipeline`: `flush_timeout_seconds`, `backoff_base_seconds`, `backoff_max_seconds`, `shutdown_timeout_seconds`.
+- `cdc`: `stream_name` (required; empty or whitespace-only is rejected), `begin_key` / `end_key` (paired hex strings or bytes, `begin_key < end_key`), `max_record_bytes` (optional; `None` derives it from the stream name, see [CDC spec](CDC-CONSUMER-SPEC.md)), `checkpoint_path` (required; tuple/list of directory-prefix components), `checkpoint_timeout_seconds` (default 5), `checkpoint_retry_limit` (default 10), `ack_timeout_seconds` (default 5), `proxy_consume_poll_timeout_seconds` (default 5; match the server knob).
+- `kafka`: `bootstrap_servers`, `topic`. `transactional_id` was removed and is a config error; slice 4 adds `transactional_id_prefix` ([Kafka fencing](FAILOVER-SPEC.md#kafka-fencing)).
+- `pipeline`: `flush_timeout_seconds` (default 5; bounds each flush and each transactional commit attempt; must be below the 10 s progress deadline or `from_dict` raises), `backoff_base_seconds`, `backoff_max_seconds`, `shutdown_timeout_seconds` (default 15).
+- `pod`: `name` (default host name; display-only).
 
-Unknown keys at any level raise `ValueError`, so a typo fails instead of silently falling back to a default.
+Unknown keys at any level raise `ValueError`, so a typo fails instead of silently falling back to a default. The removed keys `cdc.cursor_file` and `kafka.transactional_id` raise with a migration message whatever their value.
 
 Every record is keyed by the stream name, so the record budget depends on its length. With `max_record_bytes` unset, the listener derives the largest budget that fits (`max_record_bytes_for_key`), and `from_dict` rejects the configuration if the derived or explicit budget cannot hold the stream's largest `VersionEnd` (`min_record_cap(stream_name)`: the name plus about 50 bytes, since the name is also in every record's envelope). An explicit `max_record_bytes` is rejected with `ValueError` when `max_record_bytes + len(stream_name.encode("utf-8")) + 36 > 1,000,000` (librdkafka's default `message.max.bytes`; the bridge passes no `extra_config`), since librdkafka would reject a max-size record at `produce()` ([Record size](KAFKA-PRODUCER-SPEC.md#record-size)).
 
-### Producer wiring
+### Construction and outcome
 
-`Bridge(config, *, client=None, listener=None, producer=None, producer_factory=None, checkpoint_store=None)`. The first pipeline uses the injected listener/producer if given. Every replacement producer comes from `producer_factory`, defaulting to `MutationProducer(kafka.bootstrap_servers, transactional_id=kafka.transactional_id)`.
+`Bridge(tenure, stream, config, *, client, store, leases, producer, producer_factory, clock)`, built on the tenure thread after the claim commits. `tenure` holds the `Lease`, the `lost` event and `last_ok_start` (written only by the renew thread); `stream` is a `StreamSpec(name, topic, key_range)`. The pod-owned `client`, `store` and `leases` are never closed by `Bridge`. `producer` is the pod's spare (or None); every later producer comes fresh from `producer_factory`, and `Bridge` closes every producer it used. In slice 3 transactional mode is reachable only by injecting a transactional `producer_factory`; `init_transactions()` runs after the claim, before the checks.
 
-- Transactional mode is enabled by `kafka.transactional_id`, or by injecting a transactional producer together with a `producer_factory` that builds transactional replacements. Injecting a transactional producer with neither raises `ValueError` at construction, since a rebuild would otherwise downgrade it to idempotent.
-- An injected `checkpoint_store` must share the bridge's FDB client. FDB mode requires
-  a managed listener and cannot be combined with `cursor_file`; the bridge constructs
-  the listener from validated checkpoint state. See the [FDB checkpoint contract](FDB-CHECKPOINT-SPEC.md).
-- `start()` calls `init_transactions()` on a transactional producer, so an injected one must not be pre-initialised.
+`run()` returns a `TenureOutcome(kind, reason, failed)` and never raises for a stream-level condition:
 
-### Cursor File Persistence
+| `kind` | Meaning | `failed` |
+|---|---|---|
+| `released` | Release committed (`shutdown`, `runtime_failure` or `progress_deadline`) | True for `runtime_failure` and `progress_deadline` |
+| `dropped` | Lease given up without a release (`fenced`, `lease_lost`, `self_drop`, `release_failed`, `budget_overrun`) | True |
+| `blocked` | Owner record unreadable (`unreadable_owner`): no lease held | False |
 
-When `config.cdc.cursor_file` is specified, `Bridge` persists the cursor atomically and durably:
-1. Writes JSON containing `{"stream_id": <int>, "last_consumed_version": <int>, "stream_name": <str>}` to a `.tmp` file.
-2. Calls `f.flush()` and `os.fsync(f.fileno())` to sync data blocks to disk.
-3. Performs atomic rename via `os.replace(tmp_path, cursor_file)`.
-4. Fsyncs the parent directory to guarantee the directory entry update is durable. Only `EINVAL`/`ENOTSUP`/`EOPNOTSUPP` (filesystems that cannot fsync a directory) are tolerated.
-5. Propagates any other `OSError`, a `None` position, or invalid coordinates (`ValueError`) so FoundationDB is not acknowledged unless the checkpoint is durable.
+`failed` drives the `Pod`'s re-claim cooldown and `stream_failing`. Cross-thread entry points, which never take `_step_lock`: `signal_lost(reason)` (renew thread or a fence: cancels the parked consume and purges the producer), `request_release(reason, deadline)` (SIGTERM) and `blocked_reason`.
 
-On start and on every rebuild, if `cursor_file` exists it is parsed strictly. Invalid JSON, missing or non-integer coordinates, or a `stream_name` other than `cdc.stream_name` (including a file with no `stream_name`) raise `ValueError` rather than silently resuming from a fresh or foreign cursor.
+### Error classification
 
-### Error Classification and Recovery Loop
+[Failover error mapping](FAILOVER-SPEC.md#error-mapping) is the contract; `bridge/tenure.py` `classify()` implements it. In summary:
 
-In `Bridge.run()`:
-- **Terminal errors** (`CDCTerminalError`, fatal Kafka errors via `is_fatal_kafka_error`): sets shutdown, logs with `exc_info=True`, and re-raises.
-- **Permanent errors** (a `ValueError` that is not a `SerializationError`, `CDCInvalidCursorError`, or a `CheckpointError` other than `CheckpointWriteError`, including failures during rebuild): sets shutdown and re-raises rather than retrying forever.
-- **Oversized record** (`KafkaException` with `MSG_SIZE_TOO_LARGE`): permanent, since a restart replays the same version and the same records. Logs, sets shutdown and re-raises; the version is not acknowledged. The remedy depends on where it was raised:
+- **Block** (in place; the lease stays held and renewed, checks rerun every 10 s): startup check failures, sink/stream/format/regression checkpoint errors, `CDCInvalidCursorError` and 1007, oversized records (`record_too_large`), other permanent `ValueError` (`invalid_config`), a 2000 that is still ours (`foreign_consumer`).
+- **Drop**: `CheckpointFencedError`, lease lost, self-drop deadline, a 2000 after the owner record moved on.
+- **Release** (runtime failure): fatal Kafka errors, `init_transactions()` failure, ack retries exhausted, unlisted `CDCTerminalError` codes, the 10 s progress deadline ([what counts as progress](FAILOVER-SPEC.md#taking-and-giving-up-a-stream)).
+- **Retry in place**: `CDCRetryableError`, `CheckpointWriteError` and other `CheckpointError`, retriable Kafka errors, until the progress deadline.
+
+**Oversized record** (`KafkaException` with `MSG_SIZE_TOO_LARGE`) blocks, since a resume replays the same version and the same records. The remedy depends on where it was raised:
   - From `produce()`: librdkafka rejected one record client-side (`len(value) + len(key) + 36 > message.max.bytes`). The derived default and the config check prevent this for listener-sized records. Lower `cdc.max_record_bytes`.
   - From a delivery report (re-raised by `flush()` in idempotent mode) or from `commit_transaction()` (transactional mode: the rejection makes the transaction abortable and the commit raises the same code): the broker rejected a record batch larger than the topic `max.message.bytes`. With producer defaults librdkafka batches a reply's records up to about 1,000,000 bytes, so lowering `cdc.max_record_bytes` does not help; raise the topic `max.message.bytes` to at least 1,000,061 ([Record size](KAFKA-PRODUCER-SPEC.md#record-size)).
-  - Not covered: in transactional mode, a broker rejection that arrives while the step is still producing makes the next `produce()` fail with `_STATE`, and the abort clears the stored size error. The bridge treats `_STATE` as recoverable and rebuilds and replays indefinitely ([#45](https://github.com/Ronitsabhaya75/Kafka-FDB-Streamline/issues/45)).
-- **Retry in place** (e.g. `CDCRetryableError` from poll, checkpoint or ack failure, retriable-commit exhaustion): backs off and calls `step()` again on the same pipeline.
-- **Rebuild** when the failure left state only a resume from checkpoint clears: producer `closed` or `fatal`, listener `delivery_failed` (`SerializationError`/`RecordTooLargeError`), or listener `awaiting_ack` after a non-fatal transactional abort (no `commit_outstanding`). `_rebuild_pipeline()`:
-  1. Does nothing while `commit_outstanding` is set (rule 7); the next `step()` retries the commit.
-  2. Closes the old producer and listener.
-  3. Reloads the last durable cursor from the selected backend: validates and loads
-     `cdc.cursor_file` in file mode; in FDB mode revalidates Kafka sink identity, verifies
-     the original owner claim, loads the FDB cursor and validates stream/retention state.
-  4. Starts a new `FDBMutationListener` from that cursor and builds a producer from `producer_factory` (calling `init_transactions()` if transactional).
-  5. Binds a new `BridgePipeline`. Before calling its first `step()`, rechecks shutdown
-     under the step lock; a signal during rebuild therefore cannot start a new poll.
+  - Not covered: in transactional mode, a broker rejection that arrives while the step is still producing makes the next `produce()` fail with `_STATE`, and the abort clears the stored size error. The bridge treats `_STATE` as recoverable and rebuilds and replays until the progress deadline ([#45](https://github.com/Ronitsabhaya75/Kafka-FDB-Streamline/issues/45)).
 
-  A failed rebuild closes whatever it built, leaves the listener, producer and pipeline unset, and raises. `run()` backs off and retries the rebuild. It never exits silently because no pipeline is bound; it returns normally only after shutdown is requested.
+**Rebuild** when the failure left state only a resume from checkpoint clears: producer `closed` or `fatal`, listener `delivery_failed` (`SerializationError`), or listener `awaiting_ack` after a non-fatal transactional abort (no `commit_outstanding`). A rebuild stays inside the tenure and never claims. It does nothing while `commit_outstanding` is set (rule 7), closes the old producer and listener, loads the checkpoint under the tenure's lease, re-runs the stream checks, starts a new `FDBMutationListener` from that cursor and builds a producer from `producer_factory`. A failed rebuild closes whatever it built and backs off; the gate runs again before the new pipeline's first step.
 
-A `RecordTooLargeError` caused by the data itself recurs after every rebuild, so the bridge retries it with backoff indefinitely.
+### Self-drop gate, release and teardown
 
-### Thread Safety and Teardown
-
-`run()` returns normally if shutdown has already been requested, including when stop
-has cleared the handles before the daemon worker enters it. Without a shutdown request,
-calling it before `start()` remains an error. Handle validation is serialized with
-teardown under the step lock.
-
-`Bridge.stop(*, deadline=None)`:
-1. Requests shutdown and explicitly cancels a parked consume future, preventing new
-   native operations. It waits for the step lock using the remaining total budget.
-2. Under the step lock, attempts to finish an outstanding Kafka commit before closing
-   handles. An unknown commit outcome can still replay on restart; checkpointing and
-   acknowledgement never precede confirmed Kafka delivery.
-3. Attempts every close and re-raises the first close failure. The producer close receives
-   only the remaining budget. Handles are never closed concurrently with a pipeline step.
-
-One monotonic deadline covers the lock, commit handling and all closes. Cleanup runs
-on a daemon thread; an unresponsive call cannot make `stop()` exceed the deadline.
-Expiry raises `TimeoutError`. The CLI shares that deadline with its worker join.
+Every consume (including each first-consume 2000 retry inside the listener, via `before_consume`), produce, flush, commit, save and ack is gated: once `tenure.lost` is set or the self-drop deadline passes, the call is never made and the tenure drops (no Kafka commit, `producer.close(timeout=0)`, no ack, no release). Release (SIGTERM or runtime failure) stops polling, finishes the outstanding reply through save, closes the producer, then the listener, then releases the lease, all under the shutdown deadline; an overrun or `lost` switches to drop. Every wait and deadline goes through the injected `Clock`. Details: [taking and giving up a stream](FAILOVER-SPEC.md#taking-and-giving-up-a-stream).
 
 ---
 
@@ -173,16 +143,15 @@ Expiry raises `TimeoutError`. The CLI shares that deadline with its worker join.
 
 ## FDB checkpoint backend and CLI
 
-Set `cdc.checkpoint_path` to enable sink-checked FDB cursor storage instead of
-`cdc.cursor_file`; the two settings are mutually exclusive. `Bridge` validates
-stream identity, configured range and checkpoint overlap before registration,
-and revalidates Kafka cluster/topic identity and the original owner claim on rebuild. FDB checkpoint writes
-use the existing checkpoint callback and preserve phase-only retries. Permanent
-checkpoint errors stop the loop; transient transaction failures retry in place.
+`cdc.checkpoint_path` is required: cursors and leases live in the sink-checked FDB
+checkpoint store. The pod runs the overlap guard and registration once at pod start;
+each tenure checks stream identity, range and the sink-checked checkpoint after its
+claim, and every save, load and ack is fenced by the tenure's lease. FDB checkpoint writes
+use the existing checkpoint callback and preserve phase-only retries.
 
-The `streamline-daemon` command wraps this same `Bridge` with signal handling and
-FDB checkpoints by default. It chooses `fdb.cdc.<stream_name>` unless overridden.
+The `streamline-daemon` command runs one `Pod` per process with signal handling. It
+chooses `fdb.cdc.<stream_name>` unless overridden.
 See [FDB checkpoint and CLI contract](FDB-CHECKPOINT-SPEC.md) for the wire format,
-configuration, single-process ownership requirement, exit codes and tests.
+configuration, exit codes and tests.
 Lease-based take/give-up in `Bridge`:
 [taking and giving up a stream](FAILOVER-SPEC.md#taking-and-giving-up-a-stream).

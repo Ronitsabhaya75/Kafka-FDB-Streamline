@@ -11,11 +11,17 @@ test inject latency or errors at ``get``, ``get_range``, ``commit`` and
 """
 
 import struct
+import sys
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from typing import Any
+
+import pytest
+
+from fdb_kafka_bridge.cdc.checkpoint import CheckpointStore, SinkIdentity
+from fdb_kafka_bridge.cdc.lease import Leases
 
 RETRYABLE = frozenset(
     {1007, 1009, 1020, 1021, 1037, 1038, 1039, 1042, 1051, 1078, 1213}
@@ -231,7 +237,8 @@ class _Reader:
         tr._op("get")
         if not self._snapshot:
             tr.reads.append((key, key + b"\x00"))
-        base = tr.db._at(key, tr._version())
+        with tr.db.lock:
+            base = tr.db._at(key, tr._version())
         return _Done(_apply(base, (op for k, op in tr.writes if k == key)))
 
     def get_range(self, begin: bytes, end: bytes) -> list[KeyValue]:
@@ -239,16 +246,17 @@ class _Reader:
         tr._op("get_range")
         if not self._snapshot:
             tr.reads.append((begin, end))
-        version = tr._version()
-        keys = {k for k in tr.db.history if begin <= k < end}
-        keys |= {k for k, _ in tr.writes if begin <= k < end}
-        rows = []
-        for key in sorted(keys):
-            value = _apply(
-                tr.db._at(key, version), (op for k, op in tr.writes if k == key)
-            )
-            if value is not None:
-                rows.append(KeyValue(key, value))
+        with tr.db.lock:
+            version = tr._version()
+            keys = {k for k in tr.db.history if begin <= k < end}
+            keys |= {k for k, _ in tr.writes if begin <= k < end}
+            rows = []
+            for key in sorted(keys):
+                value = _apply(
+                    tr.db._at(key, version), (op for k, op in tr.writes if k == key)
+                )
+                if value is not None:
+                    rows.append(KeyValue(key, value))
         return rows
 
 
@@ -275,7 +283,8 @@ class Transaction(_Reader):
     def _version(self) -> int:
         if self.read_version is None:
             self.priorities.append(self.priority)
-            self.read_version = self.db.version
+            with self.db.lock:
+                self.read_version = self.db.version
         return self.read_version
 
     def _timed_out(self) -> bool:
@@ -305,16 +314,17 @@ class Transaction(_Reader):
     def commit(self) -> _Done:
         self._op("commit")
         db = self.db
-        if self.writes and self.read_version is not None:
-            for begin, end in self.reads:
-                for key, versions in db.history.items():
-                    if begin <= key < end and versions[-1][0] > self.read_version:
-                        raise FDBError(1020)
-        if self.writes:
-            db.version += 1
-            for key, op in self.writes:
-                value = _apply(db._at(key, db.version), [op])
-                db.history.setdefault(key, []).append((db.version, value))
+        with db.lock:
+            if self.writes and self.read_version is not None:
+                for begin, end in self.reads:
+                    for key, versions in db.history.items():
+                        if begin <= key < end and versions[-1][0] > self.read_version:
+                            raise FDBError(1020)
+            if self.writes:
+                db.version += 1
+                for key, op in self.writes:
+                    value = _apply(db._at(key, db.version), [op])
+                    db.history.setdefault(key, []).append((db.version, value))
         self._op("committed")
         return _Done()
 
@@ -336,8 +346,11 @@ class Transaction(_Reader):
 
 
 class Database:
-    def __init__(self, clock: FakeClock) -> None:
+    def __init__(self, clock: Any) -> None:
         self.clock = clock
+        # Guards version and history. ``on_op`` hooks run outside it, so a hook may
+        # park on a SimClock without blocking other threads' transactions.
+        self.lock = threading.RLock()
         self.version = 0
         self.history: dict[bytes, list[tuple[int, bytes | None]]] = {}
         self.on_op: Callable[[str, Transaction], None] | None = None
@@ -352,19 +365,23 @@ class Database:
 
     def create_transaction(self) -> Transaction:
         tr = Transaction(self)
-        self.transactions.append(tr)
+        with self.lock:
+            self.transactions.append(tr)
         return tr
 
     def __getitem__(self, key: bytes) -> bytes | None:
-        return self._at(key, self.version)
+        with self.lock:
+            return self._at(key, self.version)
 
     def __setitem__(self, key: bytes, value: bytes) -> None:
-        self.version += 1
-        self.history.setdefault(key, []).append((self.version, value))
+        with self.lock:
+            self.version += 1
+            self.history.setdefault(key, []).append((self.version, value))
 
     def __delitem__(self, key: bytes) -> None:
-        self.version += 1
-        self.history.setdefault(key, []).append((self.version, None))
+        with self.lock:
+            self.version += 1
+            self.history.setdefault(key, []).append((self.version, None))
 
 
 def module() -> tuple[ModuleType, ModuleType]:
@@ -378,3 +395,68 @@ def module() -> tuple[ModuleType, ModuleType]:
     fdb.tuple = tuple_module  # type: ignore[attr-defined]
     fdb.Subspace = Subspace  # type: ignore[attr-defined]
     return fdb, tuple_module
+
+
+@dataclass
+class LeaseEnv:
+    kind: str
+    fdb: ModuleType
+    clock: Any  # FakeClock, SimClock, or a live test's FakeClock
+    store: CheckpointStore
+    monkeypatch: pytest.MonkeyPatch
+
+    @property
+    def db(self) -> Any:
+        return self.store.client.db
+
+    def leases(self, pod_name: str = "pod-a", **kwargs: Any) -> Leases:
+        return Leases(self.store, pod_name=pod_name, clock=self.clock, **kwargs)
+
+    def get(self, key: bytes) -> bytes | None:
+        tr = self.db.create_transaction()
+        try:
+            return tr.get(key).value
+        finally:
+            tr.cancel()
+
+    def put(self, key: bytes, value: bytes) -> None:
+        self.db[key] = value
+
+    def race(self, action: Callable[[], None]) -> None:
+        """Run ``action`` just before the next transaction's first commit."""
+        db = self.db
+        create = db.create_transaction
+
+        def racing() -> Any:
+            self.monkeypatch.setattr(db, "create_transaction", create)
+            tr = create()
+            commit = tr.commit
+            pending = [action]
+
+            def commit_after_race() -> Any:
+                while pending:
+                    pending.pop()()
+                return commit()
+
+            tr.commit = commit_after_race
+            return tr
+
+        self.monkeypatch.setattr(db, "create_transaction", racing)
+
+
+def make_env(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    clock: Any = None,
+    sink: SinkIdentity | None = None,
+) -> LeaseEnv:
+    """Install the fake bindings and open a checkpoint store over a fresh database."""
+    fdb, tuple_module = module()
+    monkeypatch.setitem(sys.modules, "fdb", fdb)
+    monkeypatch.setitem(sys.modules, "fdb.tuple", tuple_module)
+    clock = FakeClock() if clock is None else clock
+    client = SimpleNamespace(db=Database(clock))
+    sink = SinkIdentity("cluster", "topic") if sink is None else sink
+    store = CheckpointStore(client, sink=sink)  # type: ignore[arg-type]  # duck-typed client: only .db is used
+    store.open()
+    return LeaseEnv("fake", fdb, clock, store, monkeypatch)

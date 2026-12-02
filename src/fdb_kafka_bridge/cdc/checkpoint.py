@@ -6,7 +6,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, TypeVar
-from uuid import uuid4
 
 from fdb_kafka_bridge.cdc.client import FDBClient
 from fdb_kafka_bridge.cdc.listener import strinc
@@ -27,7 +26,7 @@ class CheckpointWriteError(CheckpointError):
 
 
 class CheckpointFencedError(CheckpointError):
-    """Another process claimed ownership of the stream."""
+    """The caller's lease no longer owns the stream."""
 
 
 class CheckpointRegressionError(CheckpointError):
@@ -73,7 +72,6 @@ class SinkIdentity:
             raise ValueError("Sink cluster ID and topic must be non-empty strings")
 
 
-OWNER_FORMAT_VERSION: int = 1
 FDB_TRANSACTION_TIMED_OUT: int = 1031
 
 
@@ -140,6 +138,19 @@ def check_overlap(key_range: KeyRange, captured: list[KeyRange]) -> None:
         raise CheckpointOverlapError("Checkpoint subspace overlaps CDC")
 
 
+def checkpoint_key_range(path: tuple[str, ...]) -> KeyRange:
+    """Return the key range a store at ``path`` writes, without opening it.
+
+    Args:
+        path: Store tuple prefix.
+
+    Returns:
+        Half-open range of the store's subspace.
+    """
+    prefix = import_module("fdb").Subspace(path).key()
+    return prefix, strinc(prefix)
+
+
 def check_stream_name(stream_name: object) -> None:
     """Reject non-bytes stream names, which would collide with text-led pod keys.
 
@@ -193,7 +204,6 @@ class CheckpointStore:
         self.timeout_s = timeout_s
         self.retry_limit = retry_limit
         self._subspace: Any = None
-        self._owners: dict[bytes, tuple[int, bytes]] = {}
 
     def run_transaction(
         self, operation: Callable[[Any], T], *, write: bool = False
@@ -264,11 +274,8 @@ class CheckpointStore:
         Raises:
             CheckpointOverlapError: If store writes could enter CDC.
         """
-        captured = forbidden_ranges or []
-        subspace = import_module("fdb").Subspace(self.path)
-        prefix = subspace.key()
-        check_overlap((prefix, strinc(prefix)), captured)
-        self._subspace = subspace
+        check_overlap(checkpoint_key_range(self.path), forbidden_ranges or [])
+        self._subspace = import_module("fdb").Subspace(self.path)
 
     @property
     def subspace(self) -> Any:
@@ -286,113 +293,38 @@ class CheckpointStore:
         prefix = self.subspace.key()
         return prefix, strinc(prefix)
 
-    def claim(self, stream_name: bytes) -> None:
-        """Claim a stream once; subsequent calls verify the existing ownership.
+    def verify_owner(self, stream_name: bytes, lease: "Lease") -> None:
+        """Refuse acknowledgement or rebuild once ``lease`` no longer owns the stream.
 
         Args:
-            stream_name: Raw stream name to own before loading its checkpoint.
+            stream_name: Raw stream name.
+            lease: Tenure to verify.
 
         Raises:
-            CheckpointFencedError: If an existing claim has been superseded.
-            CheckpointError: If ownership data is malformed or the claim fails.
-            TypeError: If ``stream_name`` is not bytes.
-        """
-        check_stream_name(stream_name)
-        key = self.subspace.pack((stream_name, "owner"))
-        token = uuid4().bytes
-
-        def claim(tr: Any) -> tuple[int, bytes]:
-            if stream_name in self._owners:
-                self._check_owner(tr, stream_name)
-                return self._owners[stream_name]
-            self._decode(tr.get(self.subspace.pack((stream_name,))).value)
-            value = tr.get(key).value
-            epoch, owner = self._decode_owner(value) if value is not None else (0, b"")
-            # A commit-unknown retry must not increment its own successful claim.
-            if owner == token:
-                return epoch, token
-            claimed = (epoch + 1, token)
-            tr[key] = import_module("fdb.tuple").pack(
-                (OWNER_FORMAT_VERSION, claimed[0], claimed[1])
-            )
-            return claimed
-
-        self._owners[stream_name] = self.run_transaction(claim, write=True)
-
-    def verify_owner(self, stream_name: bytes, lease: "Lease | None" = None) -> None:
-        """Refuse acknowledgement or rebuild after another process takes ownership.
-
-        Args:
-            stream_name: Raw name of a previously claimed stream.
-            lease: Tenure to verify; without one, the process claim is verified.
-
-        Raises:
-            CheckpointFencedError: If ownership is absent or has changed.
-            CheckpointFormatError: If the owner record is unreadable; without a
-                lease, also if it is not a v1 process claim (e.g. a v2 lease record).
+            CheckpointFencedError: If the owner record does not show ``lease``.
+            CheckpointFormatError: If the owner record is unreadable.
             TypeError: If ``stream_name`` is not bytes.
             ValueError: If ``lease`` belongs to another stream or its ``owner_id``
                 is not 16 bytes.
         """
         self._check_args(stream_name, lease)
-        self.run_transaction(lambda tr: self._check_owner(tr, stream_name, lease))
+        self.run_transaction(lambda tr: self._check_owner(tr, lease))
 
-    def _decode_owner(self, value: bytes) -> tuple[int, bytes]:
-        """Decode a versioned owner record as ``(epoch, token)``.
-
-        Stored layout is tuple-packed
-        ``(OWNER_FORMAT_VERSION, epoch, 16-byte token)``. Unversioned two-field
-        records are rejected so later lease fields can extend the format without
-        colliding with old binaries.
-        """
-        try:
-            fields = import_module("fdb.tuple").unpack(value)
-            if (
-                len(fields) != 3
-                or type(fields[0]) is not int
-                or fields[0] != OWNER_FORMAT_VERSION
-                or type(fields[1]) is not int
-                or fields[1] < 1
-                or not isinstance(fields[2], bytes)
-                or len(fields[2]) != 16
-            ):
-                raise ValueError("invalid owner")
-            return fields[1], fields[2]
-        except (ValueError, TypeError, IndexError, struct.error) as exc:
-            raise CheckpointFormatError("Invalid checkpoint owner") from exc
-
-    def _check_args(self, stream_name: bytes, lease: "Lease | None") -> None:
+    def _check_args(self, stream_name: bytes, lease: "Lease") -> None:
         check_stream_name(stream_name)
-        if lease is None:
-            return
         if lease.stream_name != stream_name:
             raise ValueError("Lease belongs to another stream")
         # A None owner_id would match a released record and pass the fence.
         if not (isinstance(lease.owner_id, bytes) and len(lease.owner_id) == 16):
             raise ValueError("Lease owner_id must be 16 bytes")
 
-    def _check_owner(
-        self, tr: Any, stream_name: bytes, lease: "Lease | None" = None
-    ) -> None:
-        if lease is not None:
-            self._check_lease(tr, lease)
-            return
-        expected = self._owners.get(stream_name)
-        if expected is None:
-            raise CheckpointFencedError("Claim stream ownership before saving")
-        value = tr.get(self.subspace.pack((stream_name, "owner"))).value
-        if value is None or self._decode_owner(value) != expected:
-            raise CheckpointFencedError(
-                "Stream ownership changed; stopping stale owner"
-            )
-
-    def _check_lease(self, tr: Any, lease: "Lease") -> None:
+    def _check_owner(self, tr: Any, lease: "Lease") -> None:
         # Deferred to break the import cycle: lease.py imports this module.
         from fdb_kafka_bridge.cdc.lease import OWNER_RECORD_V2, decode_owner
 
         value = tr.get(self.subspace.pack((lease.stream_name, "owner"))).value
         record = decode_owner(value)
-        # A v1 record is a process claim, never a lease's tenure.
+        # A v1 record comes from a pre-lease binary and never shows a tenure.
         if record is None or (record.version, record.epoch, record.owner_id) != (
             OWNER_RECORD_V2,
             lease.epoch,
@@ -416,15 +348,12 @@ class CheckpointStore:
         except (ValueError, TypeError, IndexError, OverflowError, struct.error) as exc:
             raise CheckpointFormatError("Invalid checkpoint data") from exc
 
-    def load(
-        self, stream_name: bytes, lease: "Lease | None" = None
-    ) -> CheckpointCursor | None:
+    def load(self, stream_name: bytes, lease: "Lease") -> CheckpointCursor | None:
         """Read and validate a stream's persisted cursor.
 
         Args:
             stream_name: Raw stream name.
-            lease: Tenure fencing the read; without one, the read is fenced only
-                after a process claim.
+            lease: Tenure fencing the read.
 
         Returns:
             Stored cursor, or None when no checkpoint exists.
@@ -432,8 +361,7 @@ class CheckpointStore:
         Raises:
             CheckpointFencedError: If the fence fails.
             CheckpointFormatError: If the stored cursor is corrupt, or the owner
-                record checked by the fence is unreadable (without a lease, also
-                if it is not a v1 process claim).
+                record checked by the fence is unreadable.
             CheckpointSinkMismatchError: If the stored cursor names another sink.
             TypeError: If ``stream_name`` is not bytes.
             ValueError: If ``lease`` belongs to another stream or its ``owner_id``
@@ -443,21 +371,18 @@ class CheckpointStore:
         key = self.subspace.pack((stream_name,))
 
         def load(tr: Any) -> CheckpointCursor | None:
-            if lease is not None or stream_name in self._owners:
-                self._check_owner(tr, stream_name, lease)
+            self._check_owner(tr, lease)
             return self._decode(tr.get(key).value)
 
         return self.run_transaction(load)
 
-    def save(
-        self, stream_name: bytes, cursor: Any, lease: "Lease | None" = None
-    ) -> None:
+    def save(self, stream_name: bytes, cursor: Any, lease: "Lease") -> None:
         """Save a monotonic cursor after all its Kafka records are durable.
 
         Args:
             stream_name: Raw stream name.
             cursor: Native cursor exposing stream_id and last_consumed_version.
-            lease: Tenure fencing the write; without one, the process claim does.
+            lease: Tenure fencing the write.
 
         Raises:
             CheckpointFencedError: If the fence fails; checked before the stored
@@ -484,7 +409,7 @@ class CheckpointStore:
         def save(tr: Any) -> None:
             # Fence first: a stale owner must see Fenced, never the stored
             # cursor's format or sink errors.
-            self._check_owner(tr, stream_name, lease)
+            self._check_owner(tr, lease)
             stored = self._decode(tr.get(key).value)
             if validate_progress(stored, new):
                 tr[key] = value

@@ -25,6 +25,14 @@ class CDCInvalidRangeError(CDCError):
     """Raised when an invalid key range is specified for CDC stream registration."""
 
 
+class CDCRangeConflictError(CDCError):
+    """A stream with this name is already registered over a different key range.
+
+    Translated from ``client_invalid_operation`` (2000) at registration, so it never
+    reads as the foreign-consumer 2000 raised at consume. Not retryable.
+    """
+
+
 class CDCConsumeError(CDCError):
     """A native consume or acknowledge call failed.
 

@@ -18,45 +18,45 @@ upon replay, but at-least-once is preserved because FDB is not acknowledged.
 
 from __future__ import annotations
 
-import errno
-import json
 import logging
-import os
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-try:
-    import fdb
-except ImportError:
-    fdb = None  # type: ignore[assignment]
-
 from confluent_kafka import KafkaException
 
 from fdb_kafka_bridge.bridge.config import BridgeConfig
-from fdb_kafka_bridge.bridge.startup import resolve_startup
+from fdb_kafka_bridge.bridge.events import log_event
+from fdb_kafka_bridge.bridge.startup import StreamSpec, check_stream
+from fdb_kafka_bridge.bridge.tenure import (
+    AckRetriesExhaustedError,
+    Action,
+    InitTransactionsError,
+    Tenure,
+    TenureLostError,
+    TenureOutcome,
+    classify,
+    release_or_classify,
+)
 from fdb_kafka_bridge.cdc.checkpoint import (
-    CheckpointError,
-    CheckpointSinkMismatchError,
+    CheckpointFencedError,
+    CheckpointFormatError,
     CheckpointStore,
-    CheckpointWriteError,
-    SinkIdentity,
 )
 from fdb_kafka_bridge.cdc.client import FDBClient
-from fdb_kafka_bridge.cdc.errors import (
-    CDCInvalidCursorError,
-    CDCRetryableError,
-    CDCTerminalError,
+from fdb_kafka_bridge.cdc.errors import CDCConsumerClosedError, CDCRetryableError
+from fdb_kafka_bridge.cdc.lease import (
+    BLOCKED_RECHECK_S,
+    PROGRESS_DEADLINE_S,
+    SELF_DROP_S,
+    Clock,
+    Leases,
+    SystemClock,
 )
 from fdb_kafka_bridge.cdc.listener import FDBMutationListener
-from fdb_kafka_bridge.kafka import (
-    MutationProducer,
-    is_fatal_kafka_error,
-    is_message_too_large_error,
-)
-from fdb_kafka_bridge.serialization.errors import SerializationError
+from fdb_kafka_bridge.kafka import MutationProducer, is_fatal_kafka_error
 from fdbkafka.cdc.v1 import mutations_pb2
 
 logger = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ DEFAULT_ACK_RETRIES: int = 3
 DEFAULT_ACK_RETRY_DELAY_SECONDS: float = 0.2
 DEFAULT_COMMIT_RETRIES: int = 3
 DEFAULT_COMMIT_RETRY_DELAY_SECONDS: float = 0.2
-DEFAULT_FLUSH_TIMEOUT_SECONDS: float = 10.0
+DEFAULT_FLUSH_TIMEOUT_SECONDS: float = 5.0
 
 Checkpoint = Callable[[Any], None]
 
@@ -132,6 +132,9 @@ class BridgePipeline:
         commit_retry_delay_seconds: float = DEFAULT_COMMIT_RETRY_DELAY_SECONDS,
         flush_timeout_seconds: float = DEFAULT_FLUSH_TIMEOUT_SECONDS,
         before_ack: Callable[[], None] | None = None,
+        clock: Clock | None = None,
+        gate: Callable[[], None] | None = None,
+        deadline: Callable[[], float] | None = None,
     ) -> None:
         """Bind a listener and producer to one topic.
 
@@ -150,8 +153,17 @@ class BridgePipeline:
             ack_retry_delay_seconds: Pause between acknowledgement attempts.
             commit_retries: Attempts for a retriable transactional commit.
             commit_retry_delay_seconds: Pause between commit attempts.
-            flush_timeout_seconds: Maximum wait for message delivery during flush.
+            flush_timeout_seconds: Maximum wait for message delivery during a
+                flush or one transactional commit attempt.
             before_ack: Optional ownership check before every ack attempt.
+            clock: Time source for retry backoff. Defaults to ``SystemClock``.
+            gate: Called before every consume, produce, flush, commit, save and
+                ack attempt, and before closing the producer after a failed flush;
+                raises to stop the step before that call.
+            deadline: Returns the ``clock.monotonic()`` time a step must end by.
+                A commit retry that could not finish by then is not started;
+                the step raises the last commit error instead. The first
+                attempt of a step is always made.
 
         Raises:
             ValueError: If the partition key is empty, or a retry count is
@@ -172,6 +184,9 @@ class BridgePipeline:
         self._topic = topic
         self._checkpoint = checkpoint
         self._before_ack = before_ack
+        self._gate: Callable[[], None] = gate or _open_gate
+        self._deadline = deadline
+        self._clock: Clock = clock or SystemClock()
         self._partition_key = _resolve_partition_key(listener, partition_key)
         self._ack_retries = ack_retries
         self._ack_retry_delay_seconds = float(ack_retry_delay_seconds)
@@ -190,6 +205,16 @@ class BridgePipeline:
     def commit_outstanding(self) -> bool:
         """Whether a Kafka transaction commit is in progress / needs retry."""
         return self._commit_outstanding
+
+    @property
+    def delivered_unacked(self) -> bool:
+        """Whether Kafka has the current reply and FDB has not acknowledged it."""
+        return self._delivered_unacked
+
+    @property
+    def checkpointed(self) -> bool:
+        """Whether the current reply's cursor is saved and only its ack remains."""
+        return self._checkpointed
 
     def step(self) -> int:
         """Process one CDC reply, or finish a delivery already in progress.
@@ -213,10 +238,11 @@ class BridgePipeline:
                 closed. FDB was not acknowledged.
             RuntimeError: The producer is closed or in a fatal error state.
                 The producer must be replaced and the listener closed.
-            CDCRetryableError: Transient FDB error. If raised during
-                ``poll_records()``, nothing was delivered. If raised after
-                Kafka delivery and checkpoint, all acknowledgement retries
-                were exhausted (call ``step`` again to retry the ack).
+            AckRetriesExhaustedError: Every acknowledgement attempt failed
+                transiently after Kafka delivery and checkpoint (call ``step``
+                again to retry the ack).
+            CDCRetryableError: Transient FDB error during ``poll_records()``;
+                nothing was delivered.
             CDCTerminalError: Non-recoverable CDC error (e.g. stream removed).
             CDCConsumerClosedError: The listener was closed.
             CDCError: Underlying FDB CDC error.
@@ -224,10 +250,12 @@ class BridgePipeline:
                 Protobuf record.
             Exception: ``checkpoint`` failed. FDB was not acknowledged. Call
                 ``step`` again to retry the checkpoint without republishing.
+            BaseException: Whatever ``gate`` raised.
         """
         if self._commit_outstanding or self._delivered_unacked:
             return self._finish_delivery()
 
+        self._gate()
         records = self._listener.poll_records()
         if not records:
             return 0
@@ -242,6 +270,8 @@ class BridgePipeline:
     def _produce_all(self, records: list[mutations_pb2.FDBMutationRecord]) -> None:
         """Enqueue every record under the same partition key."""
         for record in records:
+            # Per record, so a large reply cannot refill a just-purged queue.
+            self._gate()
             self._producer.produce(self._topic, record, key=self._partition_key)
 
     def _produce_and_flush(
@@ -250,9 +280,15 @@ class BridgePipeline:
         """Publish a non-transactional batch, or close the producer and raise."""
         try:
             self._produce_all(records)
+            self._gate()
             self._producer.flush_or_raise(self._flush_timeout_seconds)
         except (KafkaException, BufferError, TimeoutError, RuntimeError):
-            self._producer.close()
+            # A purge fails the flush; a dropped tenure must not then close at
+            # all. Close without waiting: message.timeout.ms=0 would hold any
+            # flush timeout in full on a dead broker, eating the progress
+            # window, and the batch replays from the checkpoint regardless.
+            self._gate()
+            self._producer.close(timeout=0)
             raise
         self._delivered_unacked = True
 
@@ -281,8 +317,9 @@ class BridgePipeline:
         """Retry a retriable commit. Abort only when the transaction is dead."""
         last_exc: KafkaException | None = None
         for attempt in range(1, self._commit_retries + 1):
+            self._gate()
             try:
-                self._producer.commit_transaction()
+                self._producer.commit_transaction(self._flush_timeout_seconds)
                 return
             except RuntimeError:
                 self._commit_outstanding = False
@@ -307,13 +344,21 @@ class BridgePipeline:
                     self._commit_retries,
                     exc,
                 )
-                if (
-                    attempt < self._commit_retries
-                    and self._commit_retry_delay_seconds > 0
+                if attempt == self._commit_retries or self._past_deadline(
+                    self._commit_retry_delay_seconds + self._flush_timeout_seconds
                 ):
-                    time.sleep(self._commit_retry_delay_seconds)
+                    break
+                if self._commit_retry_delay_seconds > 0:
+                    self._clock.sleep(self._commit_retry_delay_seconds)
         assert last_exc is not None
         raise last_exc
+
+    def _past_deadline(self, needed: float) -> bool:
+        """Whether ``needed`` more seconds would run past the step deadline."""
+        return (
+            self._deadline is not None
+            and self._clock.monotonic() + needed > self._deadline()
+        )
 
     def _abort_and_raise(self, exc: KafkaException | BufferError) -> NoReturn:
         """Abort the open transaction and raise ``exc``.
@@ -337,6 +382,7 @@ class BridgePipeline:
         """
         if not self._checkpointed:
             cursor = self._listener.get_position()
+            self._gate()
             self._checkpoint(cursor)
             self._checkpointed = True
         self._acknowledge_with_retry()
@@ -346,6 +392,7 @@ class BridgePipeline:
         """Acknowledge the delivered reply, backing off on ``CDCRetryableError``."""
         last_err: CDCRetryableError | None = None
         for attempt in range(1, self._ack_retries + 1):
+            self._gate()
             try:
                 if self._before_ack is not None:
                     self._before_ack()
@@ -360,9 +407,13 @@ class BridgePipeline:
                     exc,
                 )
                 if attempt < self._ack_retries and self._ack_retry_delay_seconds > 0:
-                    time.sleep(self._ack_retry_delay_seconds)
+                    self._clock.sleep(self._ack_retry_delay_seconds)
         assert last_err is not None
-        raise last_err
+        raise AckRetriesExhaustedError(str(last_err), code=last_err.code) from last_err
+
+
+def _open_gate() -> None:
+    """Gate for a pipeline outside any tenure."""
 
 
 def _resolve_partition_key(
@@ -410,161 +461,20 @@ class BridgeMetrics:
     errors_retried: int = 0
 
 
-@dataclass(frozen=True, slots=True)
-class _PersistedCursor:
-    """Minimal cursor structure exposing stream_id and last_consumed_version."""
-
-    stream_id: int
-    last_consumed_version: int
-
-
-_DIR_FSYNC_UNSUPPORTED = frozenset(
-    {errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)}
-)
-
-
-def _save_cursor_to_file(
-    path: str | None, position: Any, *, stream_name: str | None = None
-) -> None:
-    """Persist current consumer position coordinates to a file durably and atomically.
-
-    Flushes and fsyncs the temporary file before atomic rename, and fsyncs the
-    parent directory after rename to guarantee that the cursor is durable on disk
-    before the caller acknowledges the batch in FoundationDB.
-
-    Args:
-        path: Destination file path, or None/empty to skip persistence.
-        position: Native CDC cursor object exposing coordinates.
-        stream_name: CDC stream name to record alongside the coordinates, so a
-            later load can reject a file written for a different stream.
-
-    Raises:
-        ValueError: If position is None or lacks stream_id or
-            last_consumed_version.
-        OSError: If writing, fsyncing, or replacing the cursor file fails,
-            including a parent-directory fsync failure other than the
-            filesystem not supporting it.
-    """
-    if not path:
-        return
-    if position is None:
-        raise ValueError("Cannot checkpoint cursor: position is None")
-
-    stream_id = getattr(position, "stream_id", None)
-    version = getattr(position, "last_consumed_version", None)
-    if isinstance(position, dict):
-        stream_id = position.get("stream_id", stream_id)
-        version = position.get("last_consumed_version", version)
-
-    if stream_id is None or version is None:
-        raise ValueError(
-            f"Cannot checkpoint cursor: position {position!r} missing "
-            "stream_id or last_consumed_version"
-        )
-    if (
-        not isinstance(stream_id, int)
-        or isinstance(stream_id, bool)
-        or not isinstance(version, int)
-        or isinstance(version, bool)
-    ):
-        raise ValueError("stream_id and last_consumed_version must be integers")
-
-    payload: dict[str, Any] = {"stream_id": stream_id, "last_consumed_version": version}
-    if stream_name is not None:
-        payload["stream_name"] = stream_name
-
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
-        f.flush()
-        os.fsync(f.fileno())
-
-    os.replace(tmp_path, path)
-
-    # Until the parent dir is fsynced the rename may not survive a crash, so any
-    # failure here must block the FDB ack. Only filesystems that cannot fsync a
-    # directory at all are tolerated.
-    dir_path = os.path.dirname(os.path.abspath(path)) or "."
-    try:
-        dir_flags = os.O_DIRECTORY if hasattr(os, "O_DIRECTORY") else os.O_RDONLY
-        dir_fd = os.open(dir_path, dir_flags)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError as e:
-        if e.errno not in _DIR_FSYNC_UNSUPPORTED:
-            raise
-
-
-def _load_cursor_from_file(
-    path: str | None, *, stream_name: str | None = None
-) -> Any | None:
-    """Load persisted cursor coordinates from a file if present.
-
-    Args:
-        path: Path to the cursor file, or None.
-        stream_name: Expected CDC stream name. When given, the file must record
-            the same ``stream_name``; when None, the check is skipped.
-
-    Returns:
-        A reconstructed cursor instance, or None if path is None or file does not exist.
-
-    Raises:
-        ValueError: If the file exists but contains invalid cursor coordinates,
-            or ``stream_name`` is given and the file does not record that stream.
-        OSError: If reading the cursor file fails.
-    """
-    if not path or not os.path.exists(path):
-        return None
-
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-
-    if not isinstance(data, dict):
-        raise ValueError(
-            f"Corrupt cursor file at {path}: expected JSON object, "
-            f"got {type(data).__name__}"
-        )
-
-    if "stream_id" not in data or "last_consumed_version" not in data:
-        raise ValueError(
-            f"Corrupt cursor file at {path}: missing stream_id or last_consumed_version"
-        )
-
-    raw_stream_id = data["stream_id"]
-    raw_version = data["last_consumed_version"]
-    if (
-        not isinstance(raw_stream_id, int)
-        or isinstance(raw_stream_id, bool)
-        or not isinstance(raw_version, int)
-        or isinstance(raw_version, bool)
-    ):
-        raise ValueError(f"Corrupt cursor file at {path}: coordinates must be integers")
-
-    # stream_id is FDB's numeric id and cannot be mapped back to a name, so the
-    # name written at save time is the only way to detect a foreign file.
-    if stream_name is not None and data.get("stream_name") != stream_name:
-        raise ValueError(
-            f"Cursor file at {path} belongs to stream "
-            f"{data.get('stream_name')!r}, expected {stream_name!r}"
-        )
-
-    if fdb is not None and hasattr(fdb, "CdcCursor"):
-        return fdb.CdcCursor(raw_stream_id, raw_version)
-    return _PersistedCursor(stream_id=raw_stream_id, last_consumed_version=raw_version)
-
-
 class _RecordCountingListener:
     """Wrapper around FDBMutationListener to capture published records and counts."""
 
-    def __init__(self, listener: FDBMutationListener) -> None:
+    def __init__(
+        self, listener: FDBMutationListener, on_poll: Callable[[], None]
+    ) -> None:
         """Bind the underlying CDC listener.
 
         Args:
             listener: Underlying FDBMutationListener instance.
+            on_poll: Called after every poll that returns, with data or idle.
         """
         self._listener = listener
+        self._on_poll = on_poll
         self._last_records: list[mutations_pb2.FDBMutationRecord] = []
 
     def poll_records(
@@ -580,6 +490,7 @@ class _RecordCountingListener:
         """
         records = self._listener.poll_records(bridge_timestamp_ns=bridge_timestamp_ns)
         self._last_records = records
+        self._on_poll()
         return records
 
     def pop_last_records(self) -> list[mutations_pb2.FDBMutationRecord]:
@@ -598,96 +509,79 @@ class _RecordCountingListener:
 
 
 class Bridge:
-    """Autonomous Bridge daemon managing CDC listener, producer, and run loop.
+    """Run one tenure: take the stream, stream it, then release or drop it.
 
-    Orchestrates FoundationDB CDC polling, Protobuf serialization, durable Kafka
-    publishing, and watermark advancement via :class:`BridgePipeline`.
+    Built on the tenure thread after the claim commits. ``run`` performs the take
+    (``init_transactions``, stream checks, first consume), then the
+    poll → produce → flush → save → ack loop, and returns how the tenure ended.
+    Stream-level conditions never raise: they block the stream in place (the lease
+    stays held and renewed), drop the tenure, or release it.
 
-    Args:
-        config: Declarative configuration for FDB, CDC stream, Kafka, and pipeline.
-        client: Optional pre-configured :class:`FDBClient` (useful for testing).
-        checkpoint_store: Optional FDB cursor backend, shared with this client's stream.
-        listener: Optional pre-configured :class:`FDBMutationListener`.
-        producer: Optional pre-configured :class:`MutationProducer`.
-        producer_factory: Optional builder for replacement producers.
+    Every consume, produce, flush, commit, save and ack attempt is gated: once
+    ``tenure.lost`` is set or the self-drop deadline passes, the call is never
+    made. The pod-owned ``client``, ``store`` and ``leases`` are never closed here;
+    the producer passed in, and every producer built later, is.
     """
 
     def __init__(
         self,
+        tenure: Tenure,
+        stream: StreamSpec,
         config: BridgeConfig,
         *,
-        client: FDBClient | None = None,
-        listener: FDBMutationListener | None = None,
-        producer: MutationProducer | None = None,
-        producer_factory: Callable[[], MutationProducer] | None = None,
-        checkpoint_store: CheckpointStore | None = None,
+        client: FDBClient,
+        store: CheckpointStore,
+        leases: Leases,
+        producer: MutationProducer | None,
+        producer_factory: Callable[[], MutationProducer],
+        clock: Clock,
     ) -> None:
-        """Initialize the Bridge with declarative configuration.
-
-        Injected components are used by :meth:`start` and closed by
-        :meth:`stop`. A rebuild replaces the listener from ``config`` and the
-        producer from ``producer_factory`` (default: ``config.kafka``).
+        """Bind a claimed tenure to the pod's handles.
 
         Args:
-            config: Validated BridgeConfig instance.
-            client: Optional injected FDBClient.
-            listener: Optional injected FDBMutationListener.
-            producer: Optional injected MutationProducer. A transactional one
-                must not have had ``init_transactions()`` called; ``start``
-                calls it.
-            checkpoint_store: Optional FDB store bound to the same client. Cannot
-                be combined with an injected listener or a cursor file.
-            producer_factory: Builds each replacement producer after a
-                rebuild. Defaults to ``MutationProducer`` from
-                ``config.kafka``, transactional when ``transactional_id`` is
-                set.
+            tenure: The claimed tenure; its lease must be for ``stream.name``.
+            stream: The stream to run.
+            config: CDC listener knobs and the pipeline section.
+            client: The pod's open FDB client.
+            store: The pod's open checkpoint store.
+            leases: The pod's lease transactions; used only to release.
+            producer: The first producer (the pod's spare), not yet initialised
+                for transactions, or None to build one with ``producer_factory``.
+            producer_factory: Builds a fresh producer for every rebuild or resume.
+            clock: Time source for every wait and deadline.
 
         Raises:
-            ValueError: If ``producer`` is transactional but neither
-                ``producer_factory`` nor ``config.kafka.transactional_id`` is
-                given, so a rebuild would downgrade it to idempotent; or the
-                FDB checkpoint backend conflicts with an injected listener,
-                cursor file or FDB client.
+            ValueError: If the lease is for another stream.
         """
-        if (
-            producer is not None
-            and producer.transactional
-            and producer_factory is None
-            and config.kafka.transactional_id is None
-        ):
-            raise ValueError(
-                "An injected transactional producer needs producer_factory or "
-                "kafka.transactional_id so rebuilds stay transactional"
-            )
-        uses_fdb_checkpoint = (
-            checkpoint_store is not None or config.cdc.checkpoint_path is not None
-        )
-        if uses_fdb_checkpoint and (
-            listener is not None or config.cdc.cursor_file is not None
-        ):
-            raise ValueError(
-                "FDB checkpoints require a managed listener and no cursor_file"
-            )
-        if checkpoint_store is not None:
-            if client is not None and checkpoint_store.client is not client:
-                raise ValueError(
-                    "Checkpoint store and bridge must share the FDB client"
-                )
-            client = checkpoint_store.client
-        self._uses_fdb_checkpoint = uses_fdb_checkpoint
-        self._checkpoint_store = checkpoint_store
+        if tenure.lease.stream_name != stream.name:
+            raise ValueError("Tenure lease belongs to another stream")
+        self._tenure = tenure
+        self._stream = stream
         self.config = config
-        self._shutdown_requested = threading.Event()
-        self._step_lock = threading.Lock()
-        self.metrics = BridgeMetrics()
-        self._client: FDBClient | None = client
-        self._listener: FDBMutationListener | None = listener
+        self._client = client
+        self._store = store
+        self._leases = leases
         self._producer: MutationProducer | None = producer
-        self._producer_factory: Callable[[], MutationProducer] = (
-            producer_factory or self._producer_from_config
-        )
+        self._producer_factory = producer_factory
+        self._clock = clock
+        self.metrics = BridgeMetrics()
+        self._listener: FDBMutationListener | None = None
         self._pipeline: BridgePipeline | None = None
         self._counting_listener: _RecordCountingListener | None = None
+        # Set by signal_lost and request_release; never cleared, since both end
+        # the tenure.
+        self._wake = threading.Event()
+        self._lost_reason: str | None = None
+        self._release_request: tuple[str, float] | None = None
+        self._blocked_reason: str | None = None
+        self._started = clock.monotonic()
+        self._progress_at = self._started
+        # A step failed since the last successful one; a consume that returns
+        # mid-streak (e.g. replaying the failed reply) is not progress.
+        self._failing = False
+        self._resume_version: int | None = None
+        self._checks_logged = False
+        self._first_consume_logged = False
 
     @property
     def mutations_published(self) -> int:
@@ -699,313 +593,274 @@ class Bridge:
         """Total count of CDC batches acknowledged back to FoundationDB."""
         return self.metrics.batches_acked
 
-    def start(self) -> None:
-        """Initialize FDB client, register CDC stream, and start listener.
+    @property
+    def blocked_reason(self) -> str | None:
+        """The block reason while the stream is blocked, else None."""
+        return self._blocked_reason
 
-        Raises:
-            ValueError: If stream_name is empty or cursor file is corrupt or
-                belongs to another stream.
+    def signal_lost(self, reason: str) -> None:
+        """Stop the tenure now: no further consume, produce, save or ack.
+
+        Safe from any thread, without waiting for the run loop: it cancels a
+        parked consume and purges the producer queue directly. The first reason
+        recorded wins.
+
+        Args:
+            reason: Drop reason: ``lease_lost``, ``self_drop``, ``unreadable``
+                (owner record unreadable; the tenure ends blocked), ``fenced``,
+                ``budget_overrun``, or ``runtime_failure`` (only to stop the
+                handles after ``run()`` escaped).
         """
-        if self._pipeline is not None:
+        if self._lost_reason is None:
+            self._lost_reason = reason
+        self._tenure.lost.set()
+        self._wake.set()
+        # A handle assigned after these reads is caught by the post-build gate.
+        listener, producer = self._listener, self._producer
+        if listener is not None:
+            listener.cancel_pending()
+        if producer is not None:
+            producer.purge()
+
+    def request_release(self, reason: str, deadline: float) -> None:
+        """Ask the tenure to finish its in-flight reply and release the lease.
+
+        Safe from any thread. Ignored once the tenure is lost or a release was
+        already requested.
+
+        Args:
+            reason: Release reason, e.g. ``shutdown``.
+            deadline: ``clock.monotonic()`` time by which the release must
+                commit; past it the tenure drops instead.
+        """
+        if self._tenure.lost.is_set() or self._release_request is not None:
             return
+        self._release_request = (reason, deadline)
+        self._wake.set()
+        listener = self._listener
+        if listener is not None:
+            listener.cancel_pending()
 
-        if not self.config.cdc.stream_name:
-            raise ValueError("Bridge requires a non-empty cdc.stream_name")
+    def run(self) -> TenureOutcome:
+        """Run the tenure to its end.
 
-        with self._step_lock:
-            if not self._shutdown_requested.is_set():
-                self._build_pipeline()
-
-    def _producer_from_config(self) -> MutationProducer:
-        """Build a producer from ``config.kafka``."""
-        return MutationProducer(
-            self.config.kafka.bootstrap_servers,
-            transactional_id=self.config.kafka.transactional_id,
-        )
-
-    def _build_pipeline(self) -> None:
-        """Create any missing client, listener and producer, then the pipeline.
-
-        On failure the listener and producer are closed and unset (the client
-        is kept), so calling this again starts from a clean slate.
-
-        Raises:
-            Exception: Whatever opening, starting or initialising a component
-                raised.
+        Returns:
+            How the tenure ended. An unexpected error is logged and released as
+            ``runtime_failure``.
         """
+        self._started = self._progress_at = self._clock.monotonic()
         try:
-            if self._client is None:
-                client = FDBClient(
-                    cluster_file=self.config.fdb.cluster_file,
-                    api_version=self.config.fdb.api_version,
-                )
-                client.open()
-                self._client = client
-
-            if self._listener is None:
-                key_range = (
-                    (self.config.cdc.begin_key, self.config.cdc.end_key)
-                    if self.config.cdc.begin_key or self.config.cdc.end_key
-                    else None
-                )
-                if self._uses_fdb_checkpoint:
-                    cursor, register = self._resolve_fdb_startup(key_range)
-                    if not register:
-                        key_range = None
-                else:
-                    cursor = _load_cursor_from_file(
-                        self.config.cdc.cursor_file,
-                        stream_name=self.config.cdc.stream_name,
-                    )
-                self._listener = FDBMutationListener(
-                    self._client,
-                    stream_name=self.config.cdc.stream_name,
-                    key_range=key_range,
-                    cursor=cursor,
-                    max_record_bytes=self.config.cdc.max_record_bytes,
-                    ack_timeout_seconds=self.config.cdc.ack_timeout_seconds,
-                    proxy_consume_poll_timeout_seconds=(
-                        self.config.cdc.proxy_consume_poll_timeout_seconds
-                    ),
-                    before_ack=self._verify_checkpoint_owner,
-                )
-                self._listener.start()
-
-            if self._producer is None:
-                self._producer = self._producer_factory()
-            # Every producer reaching here is new or injected, so uninitialised.
-            if self._producer.transactional:
-                self._producer.init_transactions()
-        except Exception:
-            self._discard_listener_and_producer()
-            raise
-
-        self._counting_listener = _RecordCountingListener(self._listener)
-        stream_bytes = (
-            self.config.cdc.stream_name.encode("utf-8")
-            if isinstance(self.config.cdc.stream_name, str)
-            else self.config.cdc.stream_name
-        )
-        partition_key = stream_bytes if stream_bytes else None
-
-        def _checkpoint_callback(position: Any) -> None:
-            if self._checkpoint_store is not None:
-                self._checkpoint_store.save(stream_bytes, position)
-            else:
-                _save_cursor_to_file(
-                    self.config.cdc.cursor_file,
-                    position,
-                    stream_name=self.config.cdc.stream_name,
-                )
-
-        self._pipeline = BridgePipeline(
-            self._counting_listener,  # type: ignore[arg-type]
-            self._producer,
-            topic=self.config.kafka.topic,
-            checkpoint=_checkpoint_callback,
-            partition_key=partition_key,
-            flush_timeout_seconds=self.config.pipeline.flush_timeout_seconds,
-            before_ack=self._verify_checkpoint_owner,
-        )
-
-    def _verify_checkpoint_owner(self) -> None:
-        if self._checkpoint_store is not None:
-            self._checkpoint_store.verify_owner(
-                self.config.cdc.stream_name.encode("utf-8")
-            )
-
-    def _resolve_fdb_startup(
-        self, key_range: tuple[bytes, bytes] | None
-    ) -> tuple[Any | None, bool]:
-        """Validate destination and native stream before allocating or registering."""
-        if self._producer is None:
-            self._producer = self._producer_factory()
-        sink = SinkIdentity(
-            self._producer.cluster_id(self.config.pipeline.flush_timeout_seconds),
-            self.config.kafka.topic,
-        )
-        if self._checkpoint_store is None:
-            self._checkpoint_store = CheckpointStore(
-                self._client,
-                sink=sink,
-                path=self.config.cdc.checkpoint_path,
-                timeout_s=self.config.cdc.checkpoint_timeout_seconds,
-                retry_limit=self.config.cdc.checkpoint_retry_limit,
-            )
-        if self._checkpoint_store.sink != sink:
-            raise CheckpointSinkMismatchError(
-                "Kafka destination changed during rebuild"
-            )
-        return resolve_startup(
-            self._client,
-            self._checkpoint_store,
-            self.config.cdc.stream_name.encode("utf-8"),
-            key_range,
-        )
-
-    def _discard_listener_and_producer(self) -> None:
-        """Drop the pipeline, then close and unset the listener and producer.
-
-        Close errors are logged, not raised.
-        """
-        self._pipeline = None
-        self._counting_listener = None
-        if self._listener is not None:
+            return self._run()
+        except TenureLostError:
+            return self._drop()
+        except Exception as exc:
+            logger.exception("Tenure for %r failed", self._stream.name)
             try:
-                self._listener.close()
-            except Exception:
-                logger.exception("Error closing listener")
-            self._listener = None
-        if self._producer is not None:
+                return self._release("runtime_failure", failed=True, error=exc)
+            except TenureLostError:
+                return self._drop()
+
+    def _run(self) -> TenureOutcome:
+        base = self.config.pipeline.backoff_base_seconds
+        backoff = base
+        rebuild = True
+        while True:
+            if self._release_request is not None:
+                return self._release(self._release_request[0], failed=False)
             try:
-                self._producer.close(
-                    timeout=self.config.pipeline.shutdown_timeout_seconds
-                )
-            except Exception:
-                logger.exception("Error closing producer")
-            self._producer = None
-
-    def _rebuild_pipeline(self) -> None:
-        """Rebuild listener and producer from the last durable checkpoint.
-
-        A no-op while a transactional commit is outstanding: closing the
-        producer would abort a commit that may still complete, so the
-        existing pipeline is kept and the next ``step()`` retries the commit.
-        Otherwise either a new pipeline is set or this raises with the
-        listener, producer and pipeline unset; calling it again is safe.
-
-        Raises:
-            Exception: Whatever rebuilding a component raised.
-        """
-        if self._pipeline is not None and self._pipeline.commit_outstanding:
-            logger.warning("Kafka commit outstanding; retrying it before rebuild")
-            return
-        logger.info("Rebuilding bridge pipeline from checkpoint...")
-        self._discard_listener_and_producer()
-        self._build_pipeline()
-        logger.info("Bridge pipeline successfully rebuilt from checkpoint.")
-
-    def run(self) -> None:
-        """Execute continuous streaming run loop until shutdown is requested.
-
-        Other errors are retried with backoff. When one leaves the producer
-        closed or fatal, or the listener unable to poll, the pipeline is rebuilt
-        from the last checkpoint; a failed rebuild is itself retried.
-        Returns immediately if shutdown was requested, even after teardown.
-
-        Raises:
-            RuntimeError: If called before :meth:`start` without a shutdown request.
-            CDCTerminalError: If FDB CDC encounters an unrecoverable stream error.
-            KafkaException: If Kafka encounters a fatal unrecoverable error, or
-                rejects a record as larger than ``message.max.bytes``.
-            ValueError: If a checkpoint or cursor file is permanently invalid
-                (``SerializationError`` excepted, which triggers a rebuild).
-        """
-        if self._shutdown_requested.is_set():
-            return
-        with self._step_lock:
-            if self._shutdown_requested.is_set():
-                return
-            if (
-                self._listener is None
-                or self._producer is None
-                or self._pipeline is None
-                or self._counting_listener is None
-            ):
-                raise RuntimeError("Bridge must be started before calling run()")
-
-        backoff = self.config.pipeline.backoff_base_seconds
-        rebuild_pending = False
-
-        while not self._shutdown_requested.is_set():
-            try:
-                with self._step_lock:
-                    if self._shutdown_requested.is_set():
-                        break
-                    # _pipeline is None only after a failed rebuild; retry it.
-                    if rebuild_pending or self._pipeline is None:
-                        self._rebuild_pipeline()
-                        rebuild_pending = False
-                    if self._shutdown_requested.is_set():
-                        break
-                    published = self._pipeline.step()
-                    if published == 0:
-                        records = []
-                    else:
-                        records = self._counting_listener.pop_last_records()
-
-                if published == 0:
-                    self._shutdown_requested.wait(timeout=backoff)
-                    backoff = min(
-                        backoff * 1.5, self.config.pipeline.backoff_max_seconds
-                    )
-                    continue
-
-                backoff = self.config.pipeline.backoff_base_seconds
-                batch_mutations = 0
-                for record in records:
-                    if record.HasField("batch"):
-                        batch_mutations += len(record.batch.mutations)
-                    elif record.HasField("mutation"):
-                        batch_mutations += 1
-
-                self.metrics.mutations_published += batch_mutations
-                self.metrics.records_published += len(records) if records else published
-                self.metrics.batches_acked += 1
-
-            except CDCTerminalError as exc:
-                logger.error(
-                    "Terminal CDC error in bridge run loop: %s", exc, exc_info=True
-                )
-                self.request_shutdown()
-                raise
+                if rebuild or self._pipeline is None:
+                    self._rebuild()
+                    rebuild = False
+                    # A release requested before the listener existed cancelled
+                    # nothing; don't park a fresh consume.
+                    if self._release_request is not None:
+                        continue
+                assert self._pipeline is not None
+                assert self._counting_listener is not None
+                published = self._pipeline.step()
+                records = self._counting_listener.pop_last_records()
             except Exception as exc:
-                if is_fatal_kafka_error(exc):
-                    logger.error(
-                        "Fatal Kafka error in bridge run loop: %s", exc, exc_info=True
-                    )
-                    self.request_shutdown()
-                    raise
-                if is_message_too_large_error(exc):
-                    logger.error(
-                        "Record exceeds Kafka message size limit: %s",
-                        exc,
-                        exc_info=True,
-                    )
-                    self.request_shutdown()
-                    raise
-                # Checkpoint coordinates and cursor files fail the same way on
-                # every retry. SerializationError is per-reply and resumable.
-                if (
-                    isinstance(exc, (ValueError, CDCInvalidCursorError))
-                    and not isinstance(exc, SerializationError)
-                ) or (
-                    isinstance(exc, CheckpointError)
-                    and not isinstance(exc, CheckpointWriteError)
-                ):
-                    logger.error(
-                        "Permanent error in bridge run loop: %s", exc, exc_info=True
-                    )
-                    self.request_shutdown()
-                    raise
-
+                self._gate()
+                if self._release_request is not None:
+                    return self._release(self._release_request[0], failed=False)
+                action = self._resolve(exc)
+                if action.kind == "release":
+                    return self._release(action.reason, failed=True, error=exc)
+                if action.kind == "block":
+                    outcome = self._block(action.reason, exc)
+                    if outcome is not None:
+                        return outcome
+                    rebuild, backoff = False, base
+                    continue
                 self.metrics.errors_retried += 1
                 logger.warning(
-                    "Recoverable error in bridge loop: %s", exc, exc_info=True
+                    "Recoverable error in tenure loop: %s", exc, exc_info=True
                 )
-                with self._step_lock:
-                    rebuild_pending = rebuild_pending or self._needs_rebuild(exc)
-
-                self._shutdown_requested.wait(timeout=backoff)
+                rebuild = rebuild or self._needs_rebuild(exc)
+                self._failing = True
+                if self._clock.monotonic() - self._progress_at >= PROGRESS_DEADLINE_S:
+                    return self._release("progress_deadline", failed=True, error=exc)
+                self._clock.wait(self._wake, backoff)
                 backoff = min(backoff * 1.5, self.config.pipeline.backoff_max_seconds)
+                continue
+
+            self._progress_at = self._clock.monotonic()
+            self._failing = False
+            if not self._first_consume_logged:
+                self._first_consume_logged = True
+                self._log_phase("first_consume")
+            if published == 0:
+                self._clock.wait(self._wake, backoff)
+                backoff = min(backoff * 1.5, self.config.pipeline.backoff_max_seconds)
+                continue
+            backoff = base
+            self._tally(published, records)
+
+    def _consumed(self) -> None:
+        """Mark progress: a returned consume proves the listener is live."""
+        if not self._failing:
+            self._progress_at = self._clock.monotonic()
+
+    def _tally(
+        self, published: int, records: list[mutations_pb2.FDBMutationRecord]
+    ) -> None:
+        mutations = 0
+        for record in records:
+            if record.HasField("batch"):
+                mutations += len(record.batch.mutations)
+            elif record.HasField("mutation"):
+                mutations += 1
+        self.metrics.mutations_published += mutations
+        self.metrics.records_published += len(records) if records else published
+        self.metrics.batches_acked += 1
+
+    def _gate(self) -> None:
+        """Raise ``TenureLostError`` once the tenure is lost or past self-drop."""
+        if not self._tenure.lost.is_set():
+            if self._clock.monotonic() - self._tenure.last_ok_start <= SELF_DROP_S:
+                return
+            self.signal_lost("self_drop")
+        raise TenureLostError(self._lost_reason)
+
+    def _resolve(self, exc: Exception) -> Action:
+        """Classify ``exc``, settling a 2000 by re-reading the owner record.
+
+        Raises:
+            TenureLostError: If the action is a drop.
+        """
+        action = classify(exc)
+        if action.kind == "check_owner":
+            action = self._check_owner()
+        if action.kind == "drop":
+            self.signal_lost(action.reason)
+            raise TenureLostError(action.reason)
+        return action
+
+    def _check_owner(self) -> Action:
+        """Another tenure holds the record: drop; still ours: a foreign consumer."""
+        try:
+            self._store.verify_owner(self._stream.name, self._tenure.lease)
+        except CheckpointFencedError:
+            return Action("drop", "fenced")
+        except CheckpointFormatError:
+            return Action("drop", "unreadable")
+        except Exception:
+            logger.warning("Owner check after error 2000 failed", exc_info=True)
+            return Action("retry")
+        return Action("block", "foreign_consumer")
+
+    def _before_ack(self) -> None:
+        self._gate()
+        self._store.verify_owner(self._stream.name, self._tenure.lease)
+
+    def _save(self, position: Any) -> None:
+        self._store.save(self._stream.name, position, self._tenure.lease)
+
+    def _rebuild(self) -> None:
+        """Build the pipeline, replacing any existing handles; never claims.
+
+        A no-op while a transactional commit is outstanding: closing the
+        producer would abort a commit that may still complete, so the next
+        ``step()`` retries the commit instead.
+        """
+        pipeline = self._pipeline
+        if pipeline is not None and pipeline.commit_outstanding:
+            logger.warning("Kafka commit outstanding; retrying it before rebuild")
+            return
+        if pipeline is not None or self._listener is not None:
+            self._close_handles(self.config.pipeline.shutdown_timeout_seconds)
+        self._build()
+
+    def _build(self) -> None:
+        """Init transactions, check the stream, then start a listener at its cursor.
+
+        On failure every handle is closed and unset, so calling it again starts
+        clean.
+        """
+        self._gate()
+        try:
+            if self._producer is None:
+                self._producer = self._producer_factory()
+            producer = self._producer
+            if producer.transactional:
+                try:
+                    producer.init_transactions()
+                except Exception as exc:
+                    raise InitTransactionsError(str(exc)) from exc
+            cursor = check_stream(
+                self._client, self._store, self._tenure.lease, self._stream.key_range
+            )
+            if not self._checks_logged:
+                self._checks_logged = True
+                self._resume_version = (
+                    None if cursor is None else cursor.last_consumed_version
+                )
+                self._log_phase("checks_done")
+            cdc = self.config.cdc
+            self._listener = FDBMutationListener(
+                self._client,
+                stream_name=self._stream.name,
+                key_range=None,
+                cursor=cursor,
+                max_record_bytes=cdc.max_record_bytes,
+                ack_timeout_seconds=cdc.ack_timeout_seconds,
+                proxy_consume_poll_timeout_seconds=(
+                    cdc.proxy_consume_poll_timeout_seconds
+                ),
+                before_ack=self._before_ack,
+                before_consume=self._gate,
+            )
+            self._listener.start()
+            self._gate()
+        except BaseException:
+            self._close_handles(
+                0
+                if self._tenure.lost.is_set()
+                else self.config.pipeline.shutdown_timeout_seconds
+            )
+            raise
+        self._counting_listener = _RecordCountingListener(
+            self._listener, self._consumed
+        )
+        self._pipeline = BridgePipeline(
+            self._counting_listener,  # type: ignore[arg-type]
+            producer,
+            topic=self._stream.topic,
+            checkpoint=self._save,
+            partition_key=self._stream.name,
+            flush_timeout_seconds=self.config.pipeline.flush_timeout_seconds,
+            before_ack=self._before_ack,
+            clock=self._clock,
+            gate=self._gate,
+            deadline=lambda: self._progress_at + PROGRESS_DEADLINE_S,
+        )
 
     def _needs_rebuild(self, exc: Exception) -> bool:
-        """Whether ``exc`` left state that only a resume from checkpoint clears.
-
-        Requires ``_step_lock``.
-        """
+        """Whether ``exc`` left state that only a resume from checkpoint clears."""
         producer, listener, pipeline = self._producer, self._listener, self._pipeline
         if producer is None or listener is None or pipeline is None:
+            return True
+        if isinstance(exc, CDCConsumerClosedError):
             return True
         if producer.closed or producer.fatal or listener.delivery_failed:
             return True
@@ -1018,103 +873,193 @@ class Bridge:
             and isinstance(exc, (KafkaException, BufferError))
         )
 
-    def request_shutdown(self) -> None:
-        """Signal the daemon run loop to stop cleanly."""
-        self._shutdown_requested.set()
+    def _block(self, reason: str, exc: Exception) -> TenureOutcome | None:
+        """Hold the lease with no handles open, rechecking until the stream resumes.
 
-    def stop(self, *, deadline: float | None = None) -> None:
-        """Request shutdown, finish any outstanding commit, and close all handles.
-
-        A parked consume is cancelled immediately. All teardown work shares one
-        deadline. Cleanup runs on a daemon thread so an unresponsive dependency
-        cannot extend the supervisor's shutdown budget. Handles are never closed
-        concurrently with an executing pipeline step.
-
-        Args:
-            deadline: Absolute monotonic deadline shared with the daemon join.
-                Defaults to now plus ``shutdown_timeout_seconds``.
+        Returns:
+            None once a recheck builds a fresh pipeline, or the outcome if the
+            tenure is released meanwhile.
 
         Raises:
-            TimeoutError: If teardown does not complete within the total budget.
-            Exception: The first cleanup failure after attempting all closes.
+            TenureLostError: If the tenure is lost or dropped meanwhile.
         """
-        self.request_shutdown()
-        if deadline is None:
-            deadline = time.monotonic() + self.config.pipeline.shutdown_timeout_seconds
-        failures: list[BaseException] = []
-
-        def cleanup() -> None:
+        since = self._clock.monotonic()
+        self._blocked_reason = reason
+        self._log_blocked(exc)
+        self._close_handles(self.config.pipeline.shutdown_timeout_seconds)
+        while True:
+            self._clock.wait(self._wake, BLOCKED_RECHECK_S)
+            self._gate()
+            if self._release_request is not None:
+                return self._release(self._release_request[0], failed=False)
             try:
-                self._stop_before(deadline)
-            except BaseException as exc:
-                failures.append(exc)
-
-        closer = threading.Thread(target=cleanup, name="bridge-cleanup", daemon=True)
-        closer.start()
-        closer.join(max(0, deadline - time.monotonic()))
-        if closer.is_alive():
-            raise TimeoutError("Bridge teardown exceeded the total shutdown budget")
-        if failures:
-            raise failures[0]
-
-    def _stop_before(self, deadline: float) -> None:
-        if self._listener is not None:
-            self._listener.cancel_pending()
-        locked = self._step_lock.acquire(timeout=max(0, deadline - time.monotonic()))
-        if not locked:
-            raise TimeoutError("Bridge step exceeded the total shutdown budget")
-        try:
-            self._finish_outstanding_commit(max(0, deadline - time.monotonic()))
-            producer, listener, client = self._producer, self._listener, self._client
-            self._producer = self._listener = self._client = None
-            self._pipeline = None
-            self._counting_listener = None
-
-            closes: list[Callable[[], None]] = []
-            if producer is not None:
-                closes.append(
-                    lambda: producer.close(timeout=max(0, deadline - time.monotonic()))
+                # Check before building, so a still-blocked stream opens no handles.
+                check_stream(
+                    self._client,
+                    self._store,
+                    self._tenure.lease,
+                    self._stream.key_range,
                 )
-            if listener is not None:
-                closes.append(listener.close)
-            if client is not None:
-                closes.append(client.close)
-            first_error: Exception | None = None
-            for close in closes:
-                try:
-                    close()
-                except Exception as exc:
-                    logger.exception("Error closing bridge handle")
-                    first_error = first_error or exc
-            if first_error is not None:
-                raise first_error
-        finally:
-            if locked:
-                self._step_lock.release()
+                self._build()
+            except Exception as recheck:
+                action = self._resolve(recheck)
+                if action.kind == "release":
+                    return self._release(action.reason, failed=True, error=recheck)
+                if action.kind == "block":
+                    self._blocked_reason = action.reason
+                    self._log_blocked(recheck)
+                else:
+                    logger.warning(
+                        "Recheck of blocked stream failed: %s", recheck, exc_info=True
+                    )
+                continue
+            break
+        self._blocked_reason = None
+        now = self._clock.monotonic()
+        self._progress_at = now
+        self._failing = False
+        log_event(
+            "stream_unblocked",
+            stream=self._stream.name,
+            epoch=self._tenure.lease.epoch,
+            blocked_ms=int((now - since) * 1000),
+        )
+        return None
 
-    def _finish_outstanding_commit(self, timeout: float) -> None:
-        """Retry an outstanding transactional commit before the producer closes.
+    def _release(
+        self, reason: str, *, failed: bool, error: BaseException | None = None
+    ) -> TenureOutcome:
+        """Finish the in-flight reply through its save, close, then release.
 
-        Closing mid-commit aborts a transaction that may still commit. FDB is
-        not acknowledged, so nothing is lost, but the batch replays as
-        duplicates. Each ``step()`` already spends the full commit retry
-        budget, so the first failure ends the attempt.
+        Spends the requested deadline, or ``shutdown_timeout_seconds`` from now.
 
-        Args:
-            timeout: Maximum seconds to keep retrying.
+        Raises:
+            TenureLostError: If the tenure is lost or the deadline passes before
+                the release transaction starts.
+        """
+        request = self._release_request
+        deadline = (
+            request[1]
+            if request is not None
+            else self._clock.monotonic() + self.config.pipeline.shutdown_timeout_seconds
+        )
+        listener = self._listener
+        if listener is not None:
+            listener.cancel_pending()
+        self._finish_outstanding(deadline)
+        self._check_budget(deadline)
+        self._close_handles(max(0.0, deadline - self._clock.monotonic()))
+        self._check_budget(deadline)
+        return release_or_classify(
+            self._leases,
+            self._tenure.lease,
+            reason,
+            failed=failed,
+            tenure_ms=int((self._clock.monotonic() - self._started) * 1000),
+            error=error,
+        )
+
+    def _check_budget(self, deadline: float) -> None:
+        self._gate()
+        if self._clock.monotonic() >= deadline:
+            self.signal_lost("budget_overrun")
+            raise TenureLostError("budget_overrun")
+
+    def _finish_outstanding(self, deadline: float) -> None:
+        """Finish a delivered reply through its save before the producer closes.
+
+        Closing mid-commit aborts a transaction that may still commit, and a
+        delivered but unsaved reply replays as duplicates. The ack that follows
+        the save always fails once ``cancel_pending()`` has run; the save is the
+        durable point and the next leader's resume re-acknowledges it.
         """
         pipeline = self._pipeline
         if pipeline is None:
             return
-        deadline = time.monotonic() + timeout
-        while pipeline.commit_outstanding and time.monotonic() < deadline:
+        while (
+            (pipeline.commit_outstanding or pipeline.delivered_unacked)
+            and not pipeline.checkpointed
+            and self._clock.monotonic() < deadline
+        ):
             try:
                 pipeline.step()
             except Exception:
-                logger.exception("Outstanding Kafka commit failed during stop")
-                break
+                if pipeline.checkpointed:
+                    break  # the ack after the save is refused by design
+                logger.warning("Finishing the in-flight reply failed", exc_info=True)
+                self._clock.wait(
+                    self._tenure.lost,
+                    min(
+                        self.config.pipeline.backoff_base_seconds,
+                        max(0.0, deadline - self._clock.monotonic()),
+                    ),
+                )
         if pipeline.commit_outstanding:
             logger.error("Closing producer mid-commit; the batch will replay")
+
+    def _drop(self) -> TenureOutcome:
+        """Stop without acking or releasing; the lease goes stale."""
+        reason = self._lost_reason or "lease_lost"
+        self.signal_lost(reason)
+        self._close_handles(0)
+        stream, epoch = self._stream.name, self._tenure.lease.epoch
+        if reason == "unreadable":
+            log_event(
+                "stream_blocked",
+                level=logging.ERROR,
+                stream=stream,
+                reason="unreadable_owner",
+                epoch=epoch,
+            )
+            return TenureOutcome("blocked", "unreadable_owner", failed=False)
+        log_event(
+            "stream_dropped",
+            level=logging.WARNING,
+            stream=stream,
+            reason=reason,
+            epoch=epoch,
+        )
+        return TenureOutcome("dropped", reason, failed=True)
+
+    def _close_handles(self, producer_timeout: float) -> None:
+        """Drop the pipeline, then close and unset the producer and listener.
+
+        Close errors are logged, not raised.
+        """
+        self._pipeline = None
+        self._counting_listener = None
+        listener, producer = self._listener, self._producer
+        self._listener = self._producer = None
+        if producer is not None:
+            try:
+                producer.close(timeout=producer_timeout)
+            except Exception:
+                logger.exception("Error closing producer")
+        if listener is not None:
+            try:
+                listener.close()
+            except Exception:
+                logger.exception("Error closing listener")
+
+    def _log_blocked(self, exc: BaseException) -> None:
+        log_event(
+            "stream_blocked",
+            level=logging.ERROR,
+            stream=self._stream.name,
+            reason=self._blocked_reason,
+            epoch=self._tenure.lease.epoch,
+            error=exc,
+        )
+
+    def _log_phase(self, event: str) -> None:
+        log_event(
+            event,
+            stream=self._stream.name,
+            epoch=self._tenure.lease.epoch,
+            resume_version=self._resume_version,
+            # Real time: the takeover harness compares it with other processes.
+            mono=time.monotonic(),
+        )
 
 
 __all__ = [

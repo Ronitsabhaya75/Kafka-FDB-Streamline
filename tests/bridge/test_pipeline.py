@@ -11,6 +11,7 @@ from fdb_kafka_bridge.cdc.errors import CDCRetryableError, CDCTerminalError
 from fdb_kafka_bridge.cdc.listener import FDBMutationListener
 from fdb_kafka_bridge.kafka.producer import MutationProducer
 from fdbkafka.cdc.v1 import mutations_pb2
+from tests.cdc.fake_fdb import FakeClock
 
 
 def _make_record(stream: str = "test") -> mutations_pb2.FDBMutationRecord:
@@ -29,6 +30,7 @@ def _make_pipeline(
     commit_retries: int = 3,
     commit_retry_delay_seconds: float = 0.0,
     checkpoint: Callable[[object], None] | None = None,
+    clock: FakeClock | None = None,
 ) -> tuple[BridgePipeline, MagicMock, MagicMock, MagicMock, object]:
     listener = create_autospec(FDBMutationListener, instance=True)
     listener.poll_records.return_value = records or []
@@ -57,6 +59,7 @@ def _make_pipeline(
         ack_retry_delay_seconds=ack_retry_delay_seconds,
         commit_retries=commit_retries,
         commit_retry_delay_seconds=commit_retry_delay_seconds,
+        clock=clock,
     )
     assert isinstance(checkpoint_mock, MagicMock)
     return pipeline, producer, listener, checkpoint_mock, cursor
@@ -495,16 +498,13 @@ class TestAckRetry:
         assert listener.acknowledge.call_count == 2
         producer.commit_transaction.assert_called_once()
 
-    def test_ack_retry_backs_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        slept: list[float] = []
-        monkeypatch.setattr(
-            "fdb_kafka_bridge.bridge.pipeline.time.sleep",
-            lambda delay: slept.append(delay),
-        )
+    def test_ack_retry_backs_off_on_the_injected_clock(self) -> None:
+        clock = FakeClock(start=0.0)
         pipeline, _producer, listener, _checkpoint, _cursor = _make_pipeline(
             records=[_make_record()],
             ack_retries=3,
             ack_retry_delay_seconds=0.25,
+            clock=clock,
         )
         listener.acknowledge.side_effect = [
             CDCRetryableError("1"),
@@ -514,19 +514,16 @@ class TestAckRetry:
 
         pipeline.step()
 
-        assert slept == [0.25, 0.25]
+        assert clock.monotonic() == 0.5
 
-    def test_commit_retry_backs_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        slept: list[float] = []
-        monkeypatch.setattr(
-            "fdb_kafka_bridge.bridge.pipeline.time.sleep",
-            lambda delay: slept.append(delay),
-        )
+    def test_commit_retry_backs_off_on_the_injected_clock(self) -> None:
+        clock = FakeClock(start=0.0)
         pipeline, producer, _listener, _checkpoint, _cursor = _make_pipeline(
             transactional=True,
             records=[_make_record()],
             commit_retries=3,
             commit_retry_delay_seconds=0.4,
+            clock=clock,
         )
         producer.commit_transaction.side_effect = [
             KafkaException(_kafka_error(retriable=True)),
@@ -536,7 +533,7 @@ class TestAckRetry:
 
         pipeline.step()
 
-        assert slept == [0.4, 0.4]
+        assert clock.monotonic() == 0.8
 
 
 class TestPartitionKey:
@@ -642,5 +639,26 @@ def test_flush_timeout_seconds_reaches_flush_or_raise() -> None:
     pipeline.step()
 
     (call,) = producer.flush_or_raise.call_args_list
+    timeout = call.kwargs.get("timeout", call.args[0] if call.args else None)
+    assert timeout == 4.5
+
+
+def test_flush_timeout_seconds_bounds_each_commit_attempt() -> None:
+    listener = create_autospec(FDBMutationListener, instance=True)
+    listener.poll_records.return_value = [_make_record()]
+    producer = create_autospec(MutationProducer, instance=True)
+    type(producer).transactional = PropertyMock(return_value=True)
+    pipeline = BridgePipeline(
+        listener,
+        producer,
+        "cdc-topic",
+        MagicMock(),
+        partition_key=b"test-stream",
+        flush_timeout_seconds=4.5,
+    )
+
+    pipeline.step()
+
+    (call,) = producer.commit_transaction.call_args_list
     timeout = call.kwargs.get("timeout", call.args[0] if call.args else None)
     assert timeout == 4.5

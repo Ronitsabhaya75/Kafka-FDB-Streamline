@@ -1,13 +1,14 @@
 """Run a FoundationDB CDC to Kafka Bridge demonstration.
 
-Demonstrates the Kafka Bridge running as an autonomous streaming daemon:
+Demonstrates one bridge pod running in-process:
 1. Connects to FoundationDB (API 800).
-2. Initializes and launches the Kafka Bridge daemon using declarative configuration.
+2. Starts a pod from declarative configuration; it registers the stream and claims
+   its lease.
 3. Upstream application commits representative writes and atomic mutations.
 4. Bridge autonomously captures CDC mutations, serializes them to Protobuf,
    delivers them to Kafka (acks=all), and advances the FDB retention watermark.
 5. Downstream consumer verifies every record against the committed workload.
-6. Gracefully terminates the Bridge daemon with queue drainage.
+6. Stops the pod, which finishes the in-flight reply and releases the lease.
 """
 
 from __future__ import annotations
@@ -28,7 +29,10 @@ from confluent_kafka import Consumer, KafkaException
 from demo.workload import verify_workload
 from fdb_kafka_bridge.bridge.config import from_dict
 from fdb_kafka_bridge.bridge.pipeline import Bridge
+from fdb_kafka_bridge.bridge.pod import Pod, pod_start
+from fdb_kafka_bridge.cdc.checkpoint import checkpoint_key_range
 from fdb_kafka_bridge.cdc.client import FDBClient
+from fdb_kafka_bridge.cdc.lease import SystemClock
 from fdb_kafka_bridge.cdc.listener import strinc
 from fdbkafka.cdc.v1 import mutations_pb2
 
@@ -272,27 +276,25 @@ def _consume_records(
     return records
 
 
-def _stop_bridge(bridge: Bridge | None, thread: threading.Thread | None) -> None:
-    """Best-effort bridge teardown that never raises or blocks on a stuck step.
+def _stop_pod(
+    pod: Pod | None, thread: threading.Thread | None, *, budget: float
+) -> None:
+    """Ask the pod to release its stream and wait for it, without raising.
 
     Args:
-        bridge: Bridge to stop, if one was created.
-        thread: Thread running `bridge.run()`, if one was started.
+        pod: Pod to stop, if one was created.
+        thread: Thread running ``pod.run()``, if one was started.
+        budget: Seconds to wait for the pod thread.
     """
-    if bridge is None:
+    if pod is None:
         return
-    if thread is not None and thread.is_alive():
-        # stop() would wait on the step lock the stuck thread holds; the daemon
-        # thread dies with the process.
-        print(
-            "      WARNING: bridge thread still running; skipping stop()",
-            file=sys.stderr,
-        )
+    pod.request_stop()
+    if thread is None:
         return
-    try:
-        bridge.stop()
-    except Exception as exc:
-        print(f"      WARNING: bridge.stop() failed: {exc!r}", file=sys.stderr)
+    thread.join(budget)
+    if thread.is_alive():
+        # A daemon thread; it dies with the process.
+        print("      WARNING: pod thread still running after stop", file=sys.stderr)
 
 
 def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
@@ -307,7 +309,6 @@ def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
     stream_name = f"demo-{run_id}"
     topic = f"fdb-cdc-demo-{run_id}"
     prefix = f"demo/{run_id}/".encode()
-    cursor_file = f"/tmp/fdb-kafka-demo-{run_id}.cursor.json"
 
     print("=" * 76)
     print("  FoundationDB Native CDC -> Apache Kafka Bridge Demonstration")
@@ -320,8 +321,16 @@ def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
     read_version = fdb_client.get_read_version()
     print(f"      Connected to cluster. Current read version: {read_version}")
 
-    bridge: Bridge | None = None
-    bridge_thread: threading.Thread | None = None
+    checkpoint_path = ("fdb-kafka-demo", run_id)
+    pod: Pod | None = None
+    pod_thread: threading.Thread | None = None
+    bridges: list[Bridge] = []
+
+    def published() -> int:
+        return sum(b.mutations_published for b in bridges)
+
+    def acked() -> int:
+        return sum(b.batches_acked for b in bridges)
 
     try:
         _seed_clear_targets(database, prefix, count)
@@ -344,43 +353,47 @@ def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
                     "stream_name": stream_name,
                     "begin_key": prefix.hex(),
                     "end_key": strinc(prefix).hex(),
-                    "cursor_file": cursor_file,
+                    "checkpoint_path": list(checkpoint_path),
                 },
                 "kafka": {
                     "bootstrap_servers": bootstrap_servers,
                     "topic": topic,
                 },
                 "pipeline": {
-                    "flush_timeout_seconds": 10.0,
+                    "flush_timeout_seconds": 5.0,
                     "backoff_base_seconds": 0.1,
                     "backoff_max_seconds": 2.0,
                     "shutdown_timeout_seconds": 15.0,
                 },
+                "pod": {"name": f"demo-pod-{run_id}"},
             }
         )
+        shutdown_budget = bridge_cfg.pipeline.shutdown_timeout_seconds
 
-        bridge = Bridge(bridge_cfg)
-        bridge.start()
+        clock = SystemClock()
+        handles = pod_start(bridge_cfg, clock=clock, stop=threading.Event())
+        assert handles is not None
         print("      Registered CDC stream in FDB transaction subsystem.")
 
-        # Run the Bridge daemon loop in a background thread
-        bridge_errors: list[BaseException] = []
+        def build_bridge(*args: Any, **kwargs: Any) -> Bridge:
+            bridges.append(Bridge(*args, **kwargs))
+            return bridges[-1]
 
-        def _run_bridge() -> None:
-            try:
-                assert bridge is not None
-                bridge.run()
-            except BaseException as exc:
-                bridge_errors.append(exc)
-
-        bridge_thread = threading.Thread(
-            target=_run_bridge, daemon=True, name="BridgeDaemon"
+        running = Pod(bridge_cfg, handles, clock=clock, bridge_factory=build_bridge)
+        pod = running
+        exit_codes: list[int] = []
+        pod_thread = threading.Thread(
+            target=lambda: exit_codes.append(running.run()), daemon=True, name="pod"
         )
-        bridge_thread.start()
-        print("      Started autonomous Kafka Bridge daemon thread.")
-
-        # Brief warm-up to ensure CDC consumer handle is armed
-        time.sleep(1.0)
+        pod_thread.start()
+        print("      Started the pod loop; waiting for it to claim the stream.")
+        claim_deadline = time.monotonic() + timeout
+        while not bridges:
+            if exit_codes:
+                raise RuntimeError(f"Pod exited with code {exit_codes[0]}")
+            if time.monotonic() >= claim_deadline:
+                raise TimeoutError(f"Pod did not claim the stream within {timeout}s")
+            time.sleep(0.1)
 
         # 3. Transactional Writes to FoundationDB
         print(f"\n[3/7] Upstream Application: Committing {count:,} mutations to FDB")
@@ -400,48 +413,40 @@ def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
         stream_report_interval = max(100_000, count // 10)
         next_stream_report = stream_report_interval
 
-        while bridge.mutations_published < count:
-            if bridge_errors:
-                raise RuntimeError("Bridge daemon failed") from bridge_errors[0]
+        while published() < count:
+            if exit_codes:
+                raise RuntimeError(f"Pod exited with code {exit_codes[0]}")
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"Bridge published {bridge.mutations_published} of {count} "
+                    f"Bridge published {published()} of {count} "
                     f"mutations within {timeout}s deadline"
                 )
-            pub = bridge.mutations_published
+            pub = published()
             if pub >= next_stream_report and pub < count:
                 elapsed = time.monotonic() - stream_start
                 rate = pub / max(elapsed, 0.001)
                 print(
                     f"      ... bridge streamed {pub:,} / {count:,} mutations "
-                    f"({rate:,.0f} mut/sec, {bridge.batches_acked} acks)"
+                    f"({rate:,.0f} mut/sec, {acked()} acks)"
                 )
                 next_stream_report += stream_report_interval
             time.sleep(0.2)
 
         stream_duration = time.monotonic() - stream_start
-        stream_rate = bridge.mutations_published / max(stream_duration, 0.001)
+        stream_rate = published() / max(stream_duration, 0.001)
         print(
-            f"      Completed: {bridge.mutations_published:,} mutations streamed in "
+            f"      Completed: {published():,} mutations streamed in "
             f"{stream_duration:.3f}s ({stream_rate:,.0f} mut/sec)"
         )
         print(
-            f"      Batches durably acknowledged: {bridge.batches_acked:,} "
+            f"      Batches durably acknowledged: {acked():,} "
             f"(FDB retention watermark advanced)"
         )
-        bridge.request_shutdown()
-        bridge_thread.join(timeout=10.0)
-        if bridge_thread.is_alive():
-            raise TimeoutError("Bridge daemon did not stop within 10 seconds")
-        if bridge_errors:
-            raise RuntimeError("Bridge daemon failed") from bridge_errors[0]
 
         # 5. Downstream Kafka Consumer Ingestion
         print("\n[5/7] Downstream Kafka Consumers: Ingestion from Topic")
         consume_start = time.monotonic()
-        consumed = _consume_records(
-            bootstrap_servers, topic, bridge.mutations_published, timeout
-        )
+        consumed = _consume_records(bootstrap_servers, topic, published(), timeout)
         consume_duration = time.monotonic() - consume_start
         print(
             f"      Received {len(consumed):,} Kafka Protobuf records in "
@@ -450,10 +455,10 @@ def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
 
         # 6. Workload Verification
         print("\n[6/7] Workload Verification: Kafka Records vs. Committed Writes")
-        if bridge.mutations_published != count:
+        if published() != count:
             raise AssertionError(
                 f"Bridge published count mismatch: expected {count:,}, but bridge "
-                f"published {bridge.mutations_published:,}"
+                f"published {published():,}"
             )
         type_counts = verify_workload(consumed, prefix, count)
         versions = sum(1 for rec in consumed if rec.HasField("version_end"))
@@ -475,15 +480,16 @@ def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
         )
 
         # 7. Graceful Bridge Shutdown
-        print("\n[7/7] Bridge Service: Graceful Shutdown & Drain")
-        metrics = bridge.metrics
-        bridge.stop()
+        print("\n[7/7] Pod: Graceful Shutdown, Release & Drain")
+        _stop_pod(pod, pod_thread, budget=shutdown_budget + 5.0)
+        if exit_codes != [0]:
+            raise RuntimeError(f"Pod exited with {exit_codes or 'no code'}")
+        records = sum(b.metrics.records_published for b in bridges)
+        retries = sum(b.metrics.errors_retried for b in bridges)
         print(
-            f"      Bridge daemon stopped. Final metrics: "
-            f"published={metrics.mutations_published:,}, "
-            f"records={metrics.records_published:,}, "
-            f"batches_acked={metrics.batches_acked:,}, "
-            f"retries={metrics.errors_retried:,}"
+            f"      Pod released the stream and stopped. Final metrics: "
+            f"published={published():,}, records={records:,}, "
+            f"batches_acked={acked():,}, retries={retries:,}"
         )
 
         print("\n" + "=" * 76)
@@ -494,26 +500,23 @@ def run_demo(bootstrap_servers: str, timeout: float, count: int) -> None:
         print("=" * 76 + "\n")
 
     finally:
-        if bridge is not None:
-            bridge.request_shutdown()
-        if bridge_thread is not None and bridge_thread.is_alive():
-            bridge_thread.join(timeout=10.0)
-        _stop_bridge(bridge, bridge_thread)
+        if pod_thread is not None and pod_thread.is_alive():
+            _stop_pod(pod, pod_thread, budget=20.0)
         if database is not None:
-            try:
-                del database[prefix : strinc(prefix)]
-            except Exception:
-                pass
+            for begin, end in (
+                (prefix, strinc(prefix)),
+                checkpoint_key_range(checkpoint_path),
+            ):
+                try:
+                    del database[begin:end]
+                except Exception:
+                    pass
         if fdb_client is not None:
             try:
                 fdb_client.remove_cdc_stream(stream_name)
             except Exception:
                 pass
             fdb_client.close()
-        try:
-            os.unlink(cursor_file)
-        except (FileNotFoundError, OSError):
-            pass
 
 
 def main(argv: Sequence[str] | None = None) -> int:

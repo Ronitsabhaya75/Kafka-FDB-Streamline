@@ -706,3 +706,22 @@ def test_missing_cluster_identity(producer_class: MagicMock, cluster: object) ->
 def test_invalid_metadata_timeout(producer_class: MagicMock, timeout: object) -> None:
     with pytest.raises(ValueError, match="timeout"):
         MutationProducer("broker:9092").cluster_id(timeout)
+
+
+def test_purge_swallows_errors_from_librdkafka(producer_class: MagicMock) -> None:
+    producer_class.return_value.purge.side_effect = KafkaException("gone")
+    producer = MutationProducer("broker:9092")
+    producer.purge()
+    producer_class.return_value.purge.assert_called_once_with()
+
+
+def test_prewarm_fetches_topic_metadata(producer_class: MagicMock) -> None:
+    producer = MutationProducer("broker:9092")
+    producer.prewarm("orders", 2.0)
+    producer_class.return_value.list_topics.assert_called_once_with(
+        topic="orders", timeout=2.0
+    )
+    producer_class.return_value.flush.return_value = 0
+    producer.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        producer.prewarm("orders")

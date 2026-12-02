@@ -103,6 +103,7 @@ class FDBMutationListener:
         ack_timeout_seconds: float = 5.0,
         proxy_consume_poll_timeout_seconds: float = 5.0,
         before_ack: Callable[[], None] | None = None,
+        before_consume: Callable[[], None] | None = None,
         idle_ack_max_replies: int | None = None,
         idle_ack_max_seconds: float | None = None,
     ) -> None:
@@ -129,6 +130,9 @@ class FDBMutationListener:
             proxy_consume_poll_timeout_seconds: Proxy's consume hold timeout; bounds
                 error 2000 retries on the first consume of each new handle.
             before_ack: Optional ownership check before restoring a resumed ack.
+            before_consume: Optional check run before every native consume
+                attempt, including each first-consume retry; whatever it
+                raises propagates and ends the poll.
             idle_ack_max_replies: Optional count of consecutive idle replies,
                 including the current one, at which a coalesced watermark is
                 returned. ``None`` disables the count threshold.
@@ -231,6 +235,7 @@ class FDBMutationListener:
         # create can both collide with a dead process's still-live proxy lease.
         self._restart_poll = True
         self._before_ack = before_ack
+        self._before_consume = before_consume
         self.idle_ack_max_replies = idle_ack_max_replies
         self.idle_ack_max_seconds = idle_ack_max_seconds
         self._skipped_idle_replies = 0
@@ -356,6 +361,8 @@ class FDBMutationListener:
             )
         deadline = time.monotonic() + self.proxy_consume_poll_timeout_seconds
         while True:
+            if self._before_consume is not None:
+                self._before_consume()
             try:
                 batch = self._wait_operation("consume")
                 self._restart_poll = False

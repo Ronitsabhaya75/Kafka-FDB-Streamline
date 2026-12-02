@@ -439,6 +439,23 @@ class MutationProducer:
             raise ValueError("Kafka metadata did not report a cluster ID")
         return cluster_id
 
+    def prewarm(self, topic: str, timeout: float = 10.0) -> None:
+        """Fetch ``topic``'s metadata so the first produce to it does not wait.
+
+        Args:
+            topic: Destination topic.
+            timeout: Metadata request timeout in seconds.
+
+        Raises:
+            RuntimeError: If the producer is closed or fatal.
+            KafkaException: If metadata retrieval fails.
+        """
+        if self._closed:
+            raise RuntimeError("Producer is closed")
+        if self._fatal:
+            raise RuntimeError("Producer is in a fatal error state")
+        self._producer.list_topics(topic=topic, timeout=timeout)
+
     def flush(self, timeout: float = 10.0) -> int:
         """Block until all queued messages are broker-acknowledged.
 
@@ -499,6 +516,23 @@ class MutationProducer:
         a new one.
         """
         self._fatal = True
+
+    def purge(self) -> None:
+        """Drop queued and in-flight messages without closing the producer.
+
+        Safe to call from any thread, including while another thread is inside
+        ``flush`` or ``produce``. Purged messages report ``_PURGE_QUEUE`` or
+        ``_PURGE_INFLIGHT`` to their delivery callbacks, which leaves this producer
+        with delivery errors, so it is only fit to be closed afterwards. A no-op
+        once closed; errors are logged, never raised.
+        """
+        producer = self._producer
+        if producer is None:
+            return
+        try:
+            producer.purge()
+        except Exception:
+            logger.exception("Error purging producer")
 
     def close(self, timeout: float = 10.0) -> None:
         """Flush remaining messages and release the underlying producer.

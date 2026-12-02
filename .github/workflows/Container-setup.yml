@@ -303,6 +303,7 @@ jobs:
                 tests/bridge/ \
                 tests/demo/ \
                 tests/benchmarks/ \
+                --cov=fdb_kafka_bridge.bridge --cov-report=term-missing \
                 -v -m "not integration"
             '
 
@@ -342,6 +343,7 @@ jobs:
               PYTHONPATH=/workspace:/workspace/src:/workspace/protobuf/gen \
               python3 -m pytest \
                 tests/bridge/ tests/cdc/test_checkpoint*.py tests/cdc/test_lease*.py \
+                tests/cdc/test_client_integration.py \
                 --cov=fdb_kafka_bridge.cdc.checkpoint --cov=fdb_kafka_bridge.cdc.lease \
                 --cov-branch \
                 --cov-report=term-missing --cov-fail-under=100 -v \
@@ -350,3 +352,72 @@ jobs:
               # Live cases skip silently without the env flags, and pytest exits 0.
               python3 scripts/require_no_skips.py /tmp/durable.xml
             '
+
+  # Real CLI pods signalled mid-stream; nothing needs this job, so it runs beside
+  # test-bridge.
+  test-failover:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: fdb-cdc-ci-image
+
+      - name: Load Docker image
+        run: |
+          gunzip -c fdb-cdc-ci.tar.gz | docker load
+
+      - name: Start Kafka broker
+        run: |
+          docker compose -f .devcontainer/docker-compose.yml up -d kafka
+          echo "Waiting for Kafka broker on localhost:9092..."
+          python3 -c '
+          import socket, time
+          for i in range(30):
+              try:
+                  with socket.create_connection(("localhost", 9092), timeout=1):
+                      print("Kafka is ready on port 9092!")
+                      break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("Timed out waiting for Kafka broker on localhost:9092")
+          '
+
+      - name: Multi-process failover cases
+        run: |
+          mkdir -p "$RUNNER_TEMP/failover-logs"
+          docker run --rm \
+            --network host \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            -v "$RUNNER_TEMP/failover-logs:/logs" \
+            -e FDB_CDC_INTEGRATION=1 \
+            -e KAFKA_INTEGRATION=1 \
+            -e FAILOVER_INTEGRATION=1 \
+            -e KAFKA_BOOTSTRAP_SERVERS=localhost:9092 \
+            -e FAILOVER_LOG_DIR=/logs \
+            fdb-cdc:ci \
+            bash -c '
+              set -e
+              pip3 install --break-system-packages -r requirements-dev.txt
+
+              echo "=== Running Failover Cases ==="
+              PYTHONPATH=/workspace:/workspace/src:/workspace/protobuf/gen \
+              python3 -m pytest tests/failover/ -v --junitxml=/tmp/failover.xml
+
+              python3 scripts/require_no_skips.py /tmp/failover.xml
+            '
+
+      - name: Upload pod logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failover-pod-logs
+          path: ${{ runner.temp }}/failover-logs
+          retention-days: 7

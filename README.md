@@ -28,14 +28,28 @@ Installs the `fdb-kafka-bridge` distribution, which provides the import packages
 
 ```bash
 streamline-daemon --stream-name orders --subspace-prefix orders: \
-  --kafka-bootstrap-servers localhost:9092
+  --kafka-bootstrap-servers localhost:9092 --pod-name bridge-0
 ```
 
-The CLI publishes to `fdb.cdc.orders` and saves a sink-checked FDB cursor before
-acknowledging each delivered reply. Until lease-based failover ships, run one replica
-per stream (`replicas: 1`, Kubernetes `strategy: Recreate`); overlapping replicas fence
-each other but cannot retract in-flight Kafka records. The target pool design is in
-[`Failover`](docs/FAILOVER-SPEC.md).
+Each process is one pod of an active/passive pool. Run at least two replicas: one leads
+the stream under an FDB lease, the others take over within seconds if it dies. The CLI
+publishes to `fdb.cdc.orders` and saves a sink-checked FDB cursor before acknowledging
+each delivered reply. Moving from a single-replica v1 deployment needs one `Recreate`
+rollout; see [deployment](docs/FAILOVER-SPEC.md#deployment-exit-codes-and-alerts).
+
+### Configuration
+
+- `--pod-name` (`STREAMLINE_POD_NAME`, config `pod.name`) names the pod in owner records
+  and logs; it defaults to the host name and is display-only.
+- FDB checkpoints are mandatory (`cdc.checkpoint_path`; the CLI default path works).
+- `cdc.cursor_file` and `kafka.transactional_id` (`--transactional-id`) are config
+  errors (exit 2). File cursors are not imported: the first start resumes from the
+  stream's `min_version`.
+- `--flush-timeout-s` (`pipeline.flush_timeout_seconds`, default 5) bounds each Kafka
+  flush and transactional commit attempt; values at or above the 10 s progress deadline
+  are a config error (exit 2).
+
+All flags: [CLI](docs/FDB-CHECKPOINT-SPEC.md#cli).
 
 This daemon requires a patched native FDB client
 containing [FoundationDB #14351](https://github.com/apple/foundationdb/pull/14351);

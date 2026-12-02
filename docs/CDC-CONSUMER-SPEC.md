@@ -101,6 +101,7 @@ class FDBMutationListener:
         ack_timeout_seconds: float = 5.0,
         proxy_consume_poll_timeout_seconds: float = 5.0,
         before_ack: Callable[[], None] | None = None,
+        before_consume: Callable[[], None] | None = None,
         idle_ack_max_replies: int | None = None,
         idle_ack_max_seconds: float | None = None,
     ) -> None: ...
@@ -116,6 +117,10 @@ class FDBMutationListener:
 Supply exactly one of `key_range` or `subspace` to register a stream when the listener
 starts. Omit both to consume a stream registered elsewhere. Supplying both is invalid.
 The listener's `before_ack` callback runs before restoring a resumed acknowledgement.
+`before_consume` runs before every native consume attempt, including each first-consume
+2000 retry; whatever it raises ends the poll and stops the retries. The `Bridge` passes its
+self-drop gate here, so a leader frozen inside the retry loop cannot consume after a
+takeover.
 The independent `BridgePipeline.before_ack` hook runs before every normal ack attempt,
 including retries.
 Leave both `idle_ack_*` bounds `None` for per-reply idle acks; set either to coalesce

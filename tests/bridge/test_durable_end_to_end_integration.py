@@ -15,8 +15,10 @@ from confluent_kafka.admin import AdminClient, NewTopic
 from fdb_kafka_bridge.bridge.pipeline import BridgePipeline
 from fdb_kafka_bridge.cdc.checkpoint import CheckpointStore, SinkIdentity
 from fdb_kafka_bridge.cdc.client import FDBClient
+from fdb_kafka_bridge.cdc.lease import Lease, Leases
 from fdb_kafka_bridge.cdc.listener import FDBMutationListener, strinc
 from fdbkafka.cdc.v1 import mutations_pb2
+from tests.checkpoints import peek_cursor
 
 pytestmark = [
     pytest.mark.integration,
@@ -77,15 +79,24 @@ def live() -> Iterator[tuple[FDBClient, CheckpointStore, str, bytes, str, Consum
         admin.delete_topics([topic])[topic].result(30)
 
 
+def _claim(store: CheckpointStore, name: str) -> Lease:
+    claimed = Leases(store, pod_name="test").claim(name.encode())
+    assert claimed is not None
+    return claimed.lease
+
+
 def _pipeline(
-    listener: FDBMutationListener, producer: Any, store: CheckpointStore, topic: str
+    listener: FDBMutationListener,
+    producer: Any,
+    store: CheckpointStore,
+    topic: str,
+    lease: Lease,
 ) -> BridgePipeline:
-    store.claim(listener.raw_stream_name)
     return BridgePipeline(
         listener,
         producer,
         topic,
-        lambda cursor: store.save(listener.raw_stream_name, cursor),
+        lambda cursor: store.save(listener.raw_stream_name, cursor, lease),
     )
 
 
@@ -130,10 +141,11 @@ def test_split_batches_versions_and_partition_order(
         )
         if transactional:
             producer.init_transactions()
-        pipeline = _pipeline(listener, producer, store, topic)
+        lease = _claim(store, name)
+        pipeline = _pipeline(listener, producer, store, topic, lease)
         for _ in range(15):
             pipeline.step()
-            cursor = store.load(name.encode())
+            cursor = store.load(name.encode(), lease)
             if cursor is not None and cursor.last_consumed_version >= max(expected):
                 break
         else:
@@ -215,7 +227,7 @@ def test_cli_shutdown_and_restart(
             ) -> bool:
                 if process.poll() is not None:
                     pytest.fail(process.communicate()[0])
-                cursor = store.load(name.encode())
+                cursor = peek_cursor(store, name.encode())
                 return cursor is not None and cursor.last_consumed_version >= version
 
             _wait(checkpointed)
@@ -226,16 +238,36 @@ def test_cli_shutdown_and_restart(
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=10)
-    before_rejection = store.load(name.encode())
-    rejected = subprocess.run(
+    before_rejection = peek_cursor(store, name.encode())
+    # A wrong topic is a stream-level refusal: the process stays up, blocked.
+    blocked = subprocess.Popen(
         [*command, "--topic", topic + "-wrong"],
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
-        timeout=20,
     )
-    assert rejected.returncode == 3, rejected.stderr
-    assert store.load(name.encode()) == before_rejection
+    try:
+        assert blocked.stdout is not None
+        seen: list[str] = []
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            line = blocked.stdout.readline()
+            if not line:
+                break
+            seen.append(line)
+            if "stream_blocked" in line and "reason=sink_mismatch" in line:
+                break
+        assert any("reason=sink_mismatch" in line for line in seen), "".join(seen)
+        assert blocked.poll() is None
+        blocked.terminate()
+        output, _ = blocked.communicate(timeout=30)
+        assert blocked.returncode == 0, output
+    finally:
+        if blocked.poll() is None:
+            blocked.kill()
+            blocked.communicate(timeout=10)
+    assert peek_cursor(store, name.encode()) == before_rejection
     messages = _read_until(consumer, max(versions))
     keys = {
         m.single_key_mutation.key
@@ -263,28 +295,29 @@ def test_rejected_publication_replays_without_checkpoint_loss(
     tr.commit().wait()
     target_version = tr.get_committed_version()
     limited = MutationProducer(BOOTSTRAP, extra_config={"message.max.bytes": 1000})
-    pipeline = _pipeline(listener, limited, store, topic)
+    lease = _claim(store, name)
+    pipeline = _pipeline(listener, limited, store, topic, lease)
     before = None
     try:
         for _ in range(15):
-            before = store.load(name.encode())
+            before = store.load(name.encode(), lease)
             try:
                 pipeline.step()
             except KafkaException:
                 break
         else:
             pytest.fail("Producer did not reject the oversized message")
-        assert store.load(name.encode()) == before
+        assert store.load(name.encode(), lease) == before
         assert limited.closed
     finally:
         listener.close()
     resumed = FDBMutationListener(client, name, cursor=before)
     with resumed:
         producer = MutationProducer(BOOTSTRAP)
-        pipeline = _pipeline(resumed, producer, store, topic)
+        pipeline = _pipeline(resumed, producer, store, topic, lease)
         for _ in range(15):
             pipeline.step()
-            after = store.load(name.encode())
+            after = store.load(name.encode(), lease)
             if after is not None and after.last_consumed_version >= target_version:
                 break
         else:
