@@ -299,6 +299,12 @@ def directory_context(value: Any, *, index: int | None = None) -> None:
                     field="directory.path",
                     index=index,
                 )
+            if not elem:
+                raise InputValueError(
+                    f"directory.path[{i}]{at(index)} must not be empty",
+                    field="directory.path",
+                    index=index,
+                )
             try:
                 elem.encode("utf-8")
             except UnicodeEncodeError:

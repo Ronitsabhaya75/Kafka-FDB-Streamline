@@ -203,6 +203,11 @@ def deserialize_record(data: bytes) -> Record:
                 "directory context on wire has empty path or subspace prefix",
                 reason=DecodeFailure.DIRECTORY_MISMATCH,
             )
+        if any(not elem for elem in message.directory.path):
+            raise RecordDecodeError(
+                "directory context on wire has empty path element",
+                reason=DecodeFailure.DIRECTORY_MISMATCH,
+            )
         directory = FDBDirectoryContext(
             path=tuple(message.directory.path),
             subspace_prefix=message.directory.subspace_prefix,

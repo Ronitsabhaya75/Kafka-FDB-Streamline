@@ -155,7 +155,7 @@ surfaces as `VersionEnd.bridge_timestamp_ns`. Unknown fields are ignored. An abs
 | `stream_name` | not `str` | `""`, or not UTF-8-encodable |
 | `source_id` | not `str` (when not `None`) | `""`, not UTF-8-encodable, or set without `stream_id` |
 | `stream_id` | not `int` (when not `None`) | outside `0..2**64 - 1`, or set without `source_id` |
-| `directory` | not `FDBDirectoryContext`, `subspace_prefix` not `bytes`, or `path` not tuple of `str` | empty `subspace_prefix`, all-`\xff` `subspace_prefix`, empty `path`, `path` element not UTF-8-encodable, or mutation key/range outside prefix |
+| `directory` | not `FDBDirectoryContext`, `subspace_prefix` not `bytes`, or `path` not tuple of `str` | empty `subspace_prefix`, all-`\xff` `subspace_prefix`, empty `path` or `path` element, `path` element not UTF-8-encodable, or mutation key/range outside prefix |
 | other integer keywords | `type(x) is not int` (rejects `bool`, `IntEnum`, `float`) | outside its range in §2.1; `max_record_bytes < 1`; an assigned `sequence_no` past 2**32-1 |
 | strict clear range | — | ambiguous clear range crossing boundaries or unresolved under `strict_directory_clears=True`; `strict_directory_clears=True` without `directory_resolver` |
 
@@ -191,7 +191,7 @@ SerializationError(Exception)
 | `DecodeFailure` | Condition |
 |---|---|
 | `MALFORMED_WIRE` | protobuf cannot parse bytes or invalid UTF-8 string on wire (cause chained); empty `source_id` or unpaired `stream_id`/`source_id` on wire |
-| `DIRECTORY_MISMATCH` | directory context violation on wire: empty directory path or prefix, `VersionEnd` carrying a directory, or mutation key/range outside directory subspace prefix |
+| `DIRECTORY_MISMATCH` | directory context violation on wire: empty directory path, path element, or prefix, `VersionEnd` carrying a directory, or mutation key/range outside directory subspace prefix |
 | `NO_RECORD_ARM` | no `record` arm set: `b""`, foreign bytes, or an arm from a newer schema |
 | `NO_MUTATION_ARM` | mutation with no `mutation` arm set |
 | `MISSING_VERSION_INDEX` | mutation without `version_index` |

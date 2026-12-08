@@ -1180,3 +1180,81 @@ def test_serialize_version_end_identity_pair() -> None:
     rec_zero = deserialize_record(wire_zero)
     assert rec_zero.stream_id == 0
     assert rec_zero.source_id == "src-0"
+
+
+def test_directory_context_empty_path_element_rejected() -> None:
+    bad_dir_first = FDBDirectoryContext(path=("", "orders"), subspace_prefix=b"\x01")
+    bad_dir_second = FDBDirectoryContext(path=("tenants", ""), subspace_prefix=b"\x01")
+    mut = _FakeNativeMutation(MutationType.SET_VALUE, b"\x01k", b"v")
+
+    with pytest.raises(
+        InputValueError, match=r"directory\.path\[0\] must not be empty"
+    ) as exc_mut:
+        serialize_mutation(
+            mut,
+            fdb_version=1000,
+            sequence_no=0,
+            stream_name="s",
+            bridge_timestamp_ns=1000,
+            directory=bad_dir_first,
+        )
+    assert exc_mut.value.field == "directory.path"
+    assert exc_mut.value.index is None
+
+    with pytest.raises(
+        InputValueError, match=r"directory\.path\[1\] must not be empty"
+    ) as exc_batch:
+        serialize_batch(
+            [mut],
+            fdb_version=1000,
+            first_sequence_no=0,
+            stream_name="s",
+            bridge_timestamp_ns=1000,
+            directory=bad_dir_second,
+        )
+    assert exc_batch.value.field == "directory.path"
+    assert exc_batch.value.index is None
+
+    muts = [
+        _FakeNativeMutation(MutationType.SET_VALUE, b"\x01k0", b"v0"),
+        _FakeNativeMutation(MutationType.SET_VALUE, b"\x01k1", b"v1"),
+    ]
+
+    def resolver(m: _FakeNativeMutation) -> FDBDirectoryContext | None:
+        if m.param1 == b"\x01k1":
+            return bad_dir_first
+        return FDBDirectoryContext(path=("tenants", "a"), subspace_prefix=b"\x01")
+
+    with pytest.raises(
+        InputValueError,
+        match=r"directory\.path\[0\] at position 1 must not be empty",
+    ) as exc_group:
+        serialize_version_group(
+            muts,
+            fdb_version=1000,
+            max_record_bytes=100_000,
+            stream_name="s",
+            bridge_timestamp_ns=1000,
+            directory_resolver=resolver,
+        )
+    assert exc_group.value.field == "directory.path"
+    assert exc_group.value.index == 1
+
+    for bad_path in (["", "orders"], ["tenants", ""]):
+        raw_msg = mutations_pb2.FDBMutationRecord(
+            stream_name="s",
+            directory=mutations_pb2.FDBDirectoryContext(
+                path=bad_path, subspace_prefix=b"\x01"
+            ),
+            mutation=mutations_pb2.FDBMutation(
+                version_index=mutations_pb2.FDBVersionIndex(
+                    fdb_version=1000, sequence_no=0
+                ),
+                single_key_mutation=mutations_pb2.FDBSingleKeyMutation(
+                    key=b"\x01k", value=b"v", mutation_type=0
+                ),
+            ),
+        )
+        with pytest.raises(RecordDecodeError) as exc_dec:
+            deserialize_record(raw_msg.SerializeToString())
+        assert exc_dec.value.reason == DecodeFailure.DIRECTORY_MISMATCH
