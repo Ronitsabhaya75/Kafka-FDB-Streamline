@@ -13,6 +13,7 @@ from fdb_kafka_bridge.serialization.errors import (
     SerializationError,
 )
 from fdb_kafka_bridge.serialization.model import (
+    FDBDirectoryContext,
     Mutation,
     MutationBatch,
     MutationType,
@@ -21,6 +22,8 @@ from fdb_kafka_bridge.serialization.model import (
     RecordBody,
     VersionEnd,
     VersionIndex,
+    deduplication_identity,
+    legacy_deduplication_identity,
 )
 from fdb_kafka_bridge.serialization.serializer import (
     serialize_batch,
@@ -31,20 +34,23 @@ from fdb_kafka_bridge.serialization.version_group import serialize_version_group
 
 __all__ = [
     "DecodeFailure",
+    "FDBDirectoryContext",
     "InputTypeError",
     "InputValueError",
-    "RecordDecodeError",
-    "RecordTooLargeError",
-    "SerializationError",
     "Mutation",
     "MutationBatch",
     "MutationType",
     "NativeMutation",
     "Record",
     "RecordBody",
+    "RecordDecodeError",
+    "RecordTooLargeError",
+    "SerializationError",
     "VersionEnd",
     "VersionIndex",
+    "deduplication_identity",
     "deserialize_record",
+    "legacy_deduplication_identity",
     "serialize_batch",
     "serialize_mutation",
     "serialize_version_end",
