@@ -769,6 +769,10 @@ class Bridge:
                     ),
                     before_ack=self._verify_checkpoint_owner,
                 )
+                # stop() may have raced before this assignment and skipped
+                # cancel_pending(); arm _stopping so resume wait is interruptible.
+                if self._shutdown_requested.is_set():
+                    self._listener.cancel_pending()
                 self._listener.start()
 
             if self._producer is None:
