@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 streamline-daemon = "fdb_kafka_bridge.bridge.cli:main"
+streamline-supervisor = "fdb_kafka_bridge.bridge.supervisor_cli:main"
 
 [tool.setuptools]
 packages = [
