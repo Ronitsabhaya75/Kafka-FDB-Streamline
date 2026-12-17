@@ -52,7 +52,7 @@ body:
       value: |
         - **OS & Architecture**: (e.g. Linux x86_64, macOS aarch64)
         - **Python Version**: (e.g. 3.12.3)
-        - **FoundationDB Version & libfdb_c**: (e.g. 8.0.0, API version 800)
+        - **FoundationDB Version & libfdb_c**: (e.g. 8.0.1, API version 800)
         - **Kafka Broker Version**: (e.g. Kafka 3.7.0, Confluent, Redpanda)
         - **confluent-kafka Version**: (e.g. 2.6.0)
         - **Deployment Mode**: (e.g. Docker Compose, Devcontainer, bare metal)

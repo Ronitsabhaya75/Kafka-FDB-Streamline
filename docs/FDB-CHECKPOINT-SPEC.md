@@ -29,15 +29,15 @@ For `release-8.0`, the minimum source revision is
 or a descendant/backport containing that fix. The upstream mainline fix is
 `1ac38607cf0181f5ffd27b494f93e305fd84f4c9`.
 
-The unpatched **8.0.0 release binaries do not meet this requirement**. The repository's
-Dockerfile still pins those binaries as a development/CI fixture; it is not a supported
-production image for the durable bridge. Supply a patched native client before deploying
-this daemon. The Python `foundationdb` package version alone does not identify whether
+The unpatched **8.0.0 release binaries do not meet this requirement**. **8.0.1 and
+later** include this fix (and the repository's [`Dockerfile`](../Dockerfile) pins `8.0.1`).
+If deploying an older or custom build, supply a patched native client containing the
+fix above. The Python `foundationdb` package version alone does not identify whether
 `libfdb_c` contains the fix, and installing/upgrading that package does not patch the
-native library. Verify the source revision or vendor backport provenance of the actual
-client artifact, retaining its checksum with the deployment. No runtime check currently
-verifies this provenance. Passing bridge or cancellation tests does not prove an
-unpatched client is free of the race.
+native library. Verify the release version, source revision, or vendor backport
+provenance of the actual client artifact, retaining its checksum with the deployment. No
+runtime check currently verifies this provenance. Passing bridge or cancellation tests
+does not prove an unpatched client is free of the race.
 
 To obtain a patched client, build `release-8.0` at the revision above or a verified
 later descendant using the [upstream build environment and prerequisites](https://github.com/apple/foundationdb/blob/release-8.0/README.md#compiling-from-source).
