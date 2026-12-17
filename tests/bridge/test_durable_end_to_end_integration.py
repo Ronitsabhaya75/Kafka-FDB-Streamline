@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, KafkaError
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from fdb_kafka_bridge.bridge.pipeline import BridgePipeline
@@ -96,7 +96,14 @@ def _read_until(consumer: Consumer, target_version: int) -> list[Any]:
         message = consumer.poll(1)
         if message is None:
             continue
-        assert not message.error(), message.error()
+        error = message.error()
+        if error is not None:
+            if error.code() in (
+                KafkaError._PARTITION_EOF,
+                KafkaError.UNKNOWN_TOPIC_OR_PART,
+            ):
+                continue
+            pytest.fail(str(error))
         messages.append(message)
         record = mutations_pb2.FDBMutationRecord.FromString(message.value())
         if (
