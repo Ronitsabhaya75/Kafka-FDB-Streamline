@@ -22,7 +22,7 @@ pip install .
 
 Installs the `fdb-kafka-bridge` distribution, which provides the import packages `fdb_kafka_bridge` (subpackages `bridge`, `cdc`, `kafka`, `serialization`) and `fdbkafka` (generated Protobuf).
 
-`libfdb_c` is a system requirement that pip does not install. The `foundationdb` Python package depends on it at runtime: `import fdb` succeeds without it, but `fdb.api_version()` raises `Unable to locate the FoundationDB API shared library!`. For the durable bridge, install an API-800 native client (`8.0.1` or later, or a patched build) containing the fix specified in [native client minimum and build instructions](docs/FDB-CHECKPOINT-SPEC.md#native-client-minimum). The [`Dockerfile`](Dockerfile) pins `8.0.1` for development and CI.
+`libfdb_c` is a system requirement that pip does not install. The `foundationdb` Python package depends on it at runtime: `import fdb` succeeds without it, but `fdb.api_version()` raises `Unable to locate the FoundationDB API shared library!`. For the durable bridge, install an API-800 native client (`8.0.1` or later `8.0.x` pre-release, or a patched build) containing the fix specified in [native client minimum and build instructions](docs/FDB-CHECKPOINT-SPEC.md#native-client-minimum). The [`Dockerfile`](Dockerfile) pins `8.0.1` as a development/CI fixture and is not a production image.
 
 ## Run the durable bridge
 
@@ -38,7 +38,8 @@ retract in-flight Kafka records.
 
 This daemon requires an API-800 native FDB client
 containing [FoundationDB #14351](https://github.com/apple/foundationdb/pull/14351)
-(included in FoundationDB `8.0.1`, which the [`Dockerfile`](Dockerfile) pins;
+(backported in [#14373](https://github.com/apple/foundationdb/pull/14373) and
+included in the `8.0.1` pre-release pinned by [`Dockerfile`](Dockerfile);
 unpatched `8.0.0` binaries do not qualify).
 See [native client minimum](docs/FDB-CHECKPOINT-SPEC.md#native-client-minimum) for the
 exact `release-8.0` revision and artifact verification requirements.

@@ -1,6 +1,7 @@
 FROM --platform=linux/amd64 ubuntu:24.04
 
-# FoundationDB 8.0.1+ includes #14351 (see docs/FDB-CHECKPOINT-SPEC.md#native-client-minimum).
+# Development/CI fixture (not a production image). FoundationDB 8.0.1+ includes
+# #14351 (backported in #14373); see docs/FDB-CHECKPOINT-SPEC.md#native-client-minimum.
 ARG FDB_VERSION=8.0.1
 ARG FDB_RELEASE_URL=https://github.com/apple/foundationdb/releases/download/${FDB_VERSION}
 ARG FDBSERVER_SHA256=5ca7388ad5c068bc7477c522fb8e29d22f29f3adc9292c60191d15d368103125

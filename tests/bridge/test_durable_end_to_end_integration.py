@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from confluent_kafka import Consumer, KafkaError
+from confluent_kafka import Consumer
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from fdb_kafka_bridge.bridge.pipeline import BridgePipeline
@@ -38,6 +38,23 @@ def _wait(predicate: Callable[[], bool], timeout: float = 30.0) -> None:
         time.sleep(0.1)
 
 
+def _create_topic(admin: AdminClient, topic: str, partitions: int = 3) -> None:
+    admin.create_topics(
+        [NewTopic(topic, num_partitions=partitions, replication_factor=1)]
+    )[topic].result(30)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        meta = admin.list_topics(topic, timeout=5).topics.get(topic)
+        if (
+            meta is not None
+            and meta.error is None
+            and len(meta.partitions) >= partitions
+        ):
+            return
+        time.sleep(0.2)
+    pytest.fail(f"Topic {topic} did not reach {partitions} partitions")
+
+
 @pytest.fixture
 def live() -> Iterator[tuple[FDBClient, CheckpointStore, str, bytes, str, Consumer]]:
     client = FDBClient()
@@ -46,9 +63,7 @@ def live() -> Iterator[tuple[FDBClient, CheckpointStore, str, bytes, str, Consum
     prefix = name.encode() + b":"
     topic = f"fdb.cdc.{name}"
     admin = AdminClient({"bootstrap.servers": BOOTSTRAP})
-    admin.create_topics([NewTopic(topic, num_partitions=3, replication_factor=1)])[
-        topic
-    ].result(30)
+    _create_topic(admin, topic)
     store = CheckpointStore(
         client,
         sink=SinkIdentity(admin.list_topics(timeout=10).cluster_id, topic),
@@ -96,14 +111,7 @@ def _read_until(consumer: Consumer, target_version: int) -> list[Any]:
         message = consumer.poll(1)
         if message is None:
             continue
-        error = message.error()
-        if error is not None:
-            if error.code() in (
-                KafkaError._PARTITION_EOF,
-                KafkaError.UNKNOWN_TOPIC_OR_PART,
-            ):
-                continue
-            pytest.fail(str(error))
+        assert not message.error(), message.error()
         messages.append(message)
         record = mutations_pb2.FDBMutationRecord.FromString(message.value())
         if (
