@@ -24,23 +24,25 @@ automatic migration between file and FDB progress is provided.
 The durable bridge requires an API-800 native `libfdb_c` build containing
 [FoundationDB #14351](https://github.com/apple/foundationdb/pull/14351), which fixes
 an `onMainThread` completion-lifetime race during client-thread future release.
-For `release-8.0`, the minimum source revision is
-[`edc84bc37975fa83a3665bcd28b500838654b108`](https://github.com/apple/foundationdb/commit/edc84bc37975fa83a3665bcd28b500838654b108),
-or a descendant/backport containing that fix. The upstream mainline fix is
-`1ac38607cf0181f5ffd27b494f93e305fd84f4c9`.
+Use the **8.0.1 pre-release or a later `8.0.x`** release (note that `8.0.x` is still
+marked pre-release upstream), or a `release-8.0` build at or after
+[`edc84bc37975fa83a3665bcd28b500838654b108`](https://github.com/apple/foundationdb/commit/edc84bc37975fa83a3665bcd28b500838654b108)
+(the `release-8.0` backport merged as [#14373](https://github.com/apple/foundationdb/pull/14373)).
+The upstream mainline fix is `1ac38607cf0181f5ffd27b494f93e305fd84f4c9`.
 
 The unpatched **8.0.0 release binaries do not meet this requirement**. The repository's
-Dockerfile still pins those binaries as a development/CI fixture; it is not a supported
-production image for the durable bridge. Supply a patched native client before deploying
-this daemon. The Python `foundationdb` package version alone does not identify whether
-`libfdb_c` contains the fix, and installing/upgrading that package does not patch the
-native library. Verify the source revision or vendor backport provenance of the actual
-client artifact, retaining its checksum with the deployment. No runtime check currently
-verifies this provenance. Passing bridge or cancellation tests does not prove an
-unpatched client is free of the race.
+[`Dockerfile`](../Dockerfile) now pins `8.0.1` as a development/CI fixture; it is still
+not a supported production image for the durable bridge. The Python `foundationdb`
+package version alone does not identify whether `libfdb_c` contains the fix, and
+installing/upgrading that package does not patch the native library. Verify the release
+version, source revision, or vendor backport provenance of the actual client artifact,
+retaining its checksum with the deployment. No runtime check currently verifies this
+provenance. Passing bridge or cancellation tests does not prove an unpatched client is
+free of the race.
 
-To obtain a patched client, build `release-8.0` at the revision above or a verified
-later descendant using the [upstream build environment and prerequisites](https://github.com/apple/foundationdb/blob/release-8.0/README.md#compiling-from-source).
+For custom or older builds (when not using the `8.0.1` or later `8.0.x` release
+binaries), build `release-8.0` at the revision above or a verified later descendant
+using the [upstream build environment and prerequisites](https://github.com/apple/foundationdb/blob/release-8.0/README.md#compiling-from-source).
 The upstream `foundationdb/build` container supplies the compiler/toolchain dependencies;
 the commands below assume that environment (or an equivalently provisioned host):
 
@@ -53,8 +55,8 @@ cmake --build fdb-build --target fdb_c
 ```
 
 Install the resulting native library (`libfdb_c.so` on Linux, `libfdb_c.dylib` on macOS)
-from the build tree into the bridge runtime's library search path, replacing the
-unpatched client there. Record `git -C foundationdb rev-parse HEAD` and the installed
+from the build tree into the bridge runtime's library search path (replacing any older
+unpatched client). Record `git -C foundationdb rev-parse HEAD` and the installed
 artifact's checksum. Keep the API-800 Python bindings and a CDC-enabled FDB cluster;
 building the client does not install the Python package or enable server-side CDC.
 A vendor build is also suitable if its provenance confirms this fix. These are upstream

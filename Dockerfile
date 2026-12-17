@@ -1,12 +1,12 @@
 FROM --platform=linux/amd64 ubuntu:24.04
 
-# Development/CI fixture. Durable deployments require a patched native client;
-# see docs/FDB-CHECKPOINT-SPEC.md#native-client-minimum (FoundationDB #14351).
-ARG FDB_VERSION=8.0.0
+# Development/CI fixture (not a production image). FoundationDB 8.0.1+ includes
+# #14351 (backported in #14373); see docs/FDB-CHECKPOINT-SPEC.md#native-client-minimum.
+ARG FDB_VERSION=8.0.1
 ARG FDB_RELEASE_URL=https://github.com/apple/foundationdb/releases/download/${FDB_VERSION}
-ARG FDBSERVER_SHA256=9ca9b1514650c3085eaf9a82f329d4dcc036a73ab2bb1fc9696ae2aa72033063
-ARG FDBCLI_SHA256=912aeaa01bb25392c6460b0450d2905245cccc58863e658d171216b12e02f2ba
-ARG LIBFDB_C_SHA256=91ebcb6ca043b11cb840c95037699604674bce584dd71bd7b4e8bfcdacbed022
+ARG FDBSERVER_SHA256=5ca7388ad5c068bc7477c522fb8e29d22f29f3adc9292c60191d15d368103125
+ARG FDBCLI_SHA256=50b9386005c17b1b16b84121af11e5c4c55e520be1e6c0681a294e59dd36ac64
+ARG LIBFDB_C_SHA256=3934e236a33297c8d3a6b7cf3768c96c79df32c7303b459b48fd9183fe85f8fd
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates \
@@ -18,7 +18,7 @@ RUN mkdir -p /var/lib/foundationdb/data \
     /var/log/foundationdb \
     /etc/foundationdb
 
-# Download prebuilt FoundationDB 8.0.0 x86_64 binaries and client library
+# Download prebuilt FoundationDB 8.0.1 x86_64 binaries and client library
 RUN curl -fsSL -o /usr/local/bin/fdbserver "${FDB_RELEASE_URL}/fdbserver.x86_64" && \
     curl -fsSL -o /usr/local/bin/fdbcli "${FDB_RELEASE_URL}/fdbcli.x86_64" && \
     curl -fsSL -o /usr/local/lib/libfdb_c.so "${FDB_RELEASE_URL}/libfdb_c.x86_64.so" && \
